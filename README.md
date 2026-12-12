@@ -12,7 +12,7 @@ Sistema embarcado de detecção de presença humana e vigilância em tempo real 
 ## Progresso do Desenvolvimento
 - [x] **Fase 1:** Estrutura PlatformIO, Display TFT ST7789V, Teclado CardKB e suporte à Expansion Board Base
 - [x] **Fase 2:** Integração do Radar HLK-LD2450 e interface de radar militar em tempo real
-- [ ] **Fase 3:** Acionamento da câmera OV3660 e visualização local na tela TFT
+- [x] **Fase 3:** Acionamento da câmera OV3660 e visualização local na tela TFT
 - [ ] **Fase 4:** Wi-Fi híbrido (STA/Hotspot/AP) e transmissão ao vivo para navegador no celular
 - [ ] **Fase 5:** Gravação no cartão microSD e acabamento final
 
