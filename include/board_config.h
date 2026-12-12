@@ -8,7 +8,7 @@
 #endif
 
 #define FW_PROJECT_NAME "SOPHIA RADAR SENTRY"
-#define FW_VERSION      "v0.3 - FASE 3"
+#define FW_VERSION      "v0.4 - FASE 4"
 
 // === Barramento I2C (CardKB v1.1 + OLED/RTC da Base) ===
 constexpr int PIN_I2C_SDA = 5;            // D4 (GPIO5)
@@ -30,12 +30,12 @@ constexpr int PIN_TFT_RST  = 3;  // D2  (GPIO3)  -> Pino 5 (RST) do TFT
 
 // === UART do Radar 24 GHz HLK-LD2450 ===
 // Cabo do usuario: Branco=Tx(RX|7), Vermelho=Rx(TX|6), Preto=5V, Amarelo=GND
-constexpr int PIN_RADAR_TX       = 43;     // D6 (GPIO43) -> RX do HLK-LD2450
-constexpr int PIN_RADAR_RX       = 44;     // D7 (GPIO44) -> TX do HLK-LD2450
-constexpr uint32_t RADAR_BAUD    = 256000; // Padrao de fabrica do HLK-LD2450
+constexpr int PIN_RADAR_TX    = 43;     // D6 (GPIO43) -> RX do HLK-LD2450
+constexpr int PIN_RADAR_RX    = 44;     // D7 (GPIO44) -> TX do HLK-LD2450
+constexpr uint32_t RADAR_BAUD = 256000; // Padrao de fabrica do HLK-LD2450
 
 // === Buzzer Passivo (integrado em D3 na Expansion Base; opcional na direta) ===
-constexpr int PIN_BUZZER   = 4;  // D3  (GPIO4)
+constexpr int PIN_BUZZER = 4; // D3 (GPIO4)
 
 // === Camera OV3660 Integrada (Conector B2B - XIAO ESP32-S3 Sense) ===
 constexpr int CAM_PIN_PWDN  = -1;
