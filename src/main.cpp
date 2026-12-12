@@ -1,8 +1,10 @@
 #include <Arduino.h>
 #include <Wire.h>
+#include <math.h>
 #include "board_config.h"
 #include "display_config.h"
 #include "cardkb.h"
+#include "radar_ld2450.h"
 
 #if USE_EXPANSION_BASE
 #include <Adafruit_GFX.h>
@@ -12,32 +14,67 @@ bool oledReady = false;
 #endif
 
 LGFX_ST7789 tft;
+LGFX_Sprite canvas(&tft); // Buffer completo 320x240 na PSRAM (zero flicker)
 CardKB keyboard;
+RadarLD2450 radar;
 
 // Paleta tatica militar (RGB565)
-constexpr uint16_t COL_BG       = 0x0020; // Preto esverdeado escuro
-constexpr uint16_t COL_PANEL    = 0x0102; // Painel escuro
-constexpr uint16_t COL_GREEN    = 0x07E0; // Verde fosforescente
-constexpr uint16_t COL_DIMGREEN = 0x0360; // Verde grade/borda
-constexpr uint16_t COL_AMBER    = 0xFD20; // Alerta ambar
-constexpr uint16_t COL_TEXT     = 0xDEFB; // Branco suave
+constexpr uint16_t COL_BG        = 0x0020; // Preto esverdeado escuro
+constexpr uint16_t COL_PANEL     = 0x0102; // Painel escuro
+constexpr uint16_t COL_GREEN     = 0x07E0; // Verde fosforescente
+constexpr uint16_t COL_MIDGREEN  = 0x0520; // Verde medio (rastro)
+constexpr uint16_t COL_DIMGREEN  = 0x02A0; // Verde grade/borda
+constexpr uint16_t COL_DARKGRID  = 0x0180; // Grade sutil
+constexpr uint16_t COL_AMBER     = 0xFD20; // Alerta ambar
+constexpr uint16_t COL_RED       = 0xF800; // Alerta vermelho / alvo critico
+constexpr uint16_t COL_CYAN      = 0x07FF; // Alvo 2
+constexpr uint16_t COL_YELLOW    = 0xFFE0; // Alvo 3
+constexpr uint16_t COL_TEXT      = 0xDEFB; // Branco suave
+
+enum class AppScreen {
+    MENU,
+    RADAR
+};
+
+AppScreen currentScreen = AppScreen::MENU;
 
 const char *MENU_ITEMS[] = {
-    "1. RADAR MILITAR  [FASE 2]",
+    "1. RADAR MILITAR  [ATIVO]",
     "2. CAMERA OV3660  [FASE 3]",
     "3. REDE WI-FI/AP  [FASE 4]",
     "4. TESTE BUZZER / HARDWARE"
 };
 constexpr int MENU_COUNT = sizeof(MENU_ITEMS) / sizeof(MENU_ITEMS[0]);
 
-int selectedMenu = 0;
-String inputBuffer = "";
-uint8_t lastKeyHex = 0x00;
-String statusMessage = "Pronto. Use setas, Enter ou digite.";
+int     selectedMenu  = 0;
+String  inputBuffer   = "";
+uint8_t lastKeyHex    = 0x00;
+String  statusMessage = "Enter no item 1 para abrir o Radar.";
 
-void beep(uint16_t freq = 1800, uint16_t ms = 45) {
+// === Parametros do Radar Militar ===
+float    radarScaleM    = 6.0f;  // Escala visual: 3m, 6m ou 8m (tecla R)
+float    alertDistM     = 3.0f;  // Zona de disparo da camera (setas / + -)
+uint32_t alertHoldSec   = 15;    // Tempo de retencao apos deteccao (segundos)
+bool     buzzerMuted    = false; // Tecla M
+bool     mirrorX        = false; // Tecla X (espelha esquerda/direita)
+
+float    sweepDeg       = -60.0f;
+float    sweepDir       = 3.5f;  // Velocidade angular da varredura
+bool     alertZoneNow   = false;
+bool     alertHoldOn    = false;
+uint32_t lastAlertMs    = 0;
+uint32_t lastSonarBeep  = 0;
+
+// Geometria do setor de radar na tela 320x240
+constexpr int RADAR_CX = 114;
+constexpr int RADAR_CY = 188;
+constexpr int RADAR_R  = 126;
+
+void beep(uint16_t freq = 1800, uint16_t ms = 40) {
 #if USE_EXPANSION_BASE
-    tone(PIN_BUZZER, freq, ms);
+    if (!buzzerMuted) {
+        tone(PIN_BUZZER, freq, ms);
+    }
 #else
     (void)freq;
     (void)ms;
@@ -50,7 +87,7 @@ void scanI2C() {
     for (uint8_t addr = 1; addr < 127; addr++) {
         Wire.beginTransmission(addr);
         if (Wire.endTransmission() == 0) {
-            Serial.printf("  -> Dispositivo encontrado em 0x%02X", addr);
+            Serial.printf("  -> Dispositivo em 0x%02X", addr);
             if (addr == ADDR_CARDKB) Serial.print(" (M5Stack Unit CardKB)");
             else if (addr == ADDR_OLED) Serial.print(" (Base OLED 0.96\")");
             else if (addr == ADDR_RTC) Serial.print(" (Base RTC PCF8563)");
@@ -58,8 +95,30 @@ void scanI2C() {
             found++;
         }
     }
-    if (found == 0) {
-        Serial.println("  -> Nenhum dispositivo I2C detectado.");
+    if (found == 0) Serial.println("  -> Nenhum dispositivo I2C detectado.");
+}
+
+// Converte angulo de radar (-60..+60, 0 = frente/cima) e raio em pixel da tela
+void polarToScreen(float angleDeg, float radiusPx, int &outX, int &outY) {
+    float rad = angleDeg * (PI / 180.0f);
+    outX = RADAR_CX + static_cast<int>(roundf(sinf(rad) * radiusPx));
+    outY = RADAR_CY - static_cast<int>(roundf(cosf(rad) * radiusPx));
+}
+
+void drawSectorArc(float radiusPx, float degStart, float degEnd, uint16_t color, bool dashed = false) {
+    int prevX = 0, prevY = 0;
+    bool hasPrev = false;
+    int stepIdx = 0;
+    for (float a = degStart; a <= degEnd + 0.1f; a += 4.0f) {
+        int x, y;
+        polarToScreen(a, radiusPx, x, y);
+        if (hasPrev && (!dashed || (stepIdx % 2 == 0))) {
+            canvas.drawLine(prevX, prevY, x, y, color);
+        }
+        prevX = x;
+        prevY = y;
+        hasPrev = true;
+        stepIdx++;
     }
 }
 
@@ -74,92 +133,301 @@ void updateBaseOled() {
     baseOled.println("SOPHIA RADAR SENTRY");
     baseOled.drawFastHLine(0, 10, 128, SSD1306_WHITE);
 
-    baseOled.setCursor(0, 15);
-    baseOled.printf("CardKB: %s\n", keyboard.isPresent() ? "OK (0x5F)" : "NAO DETEC.");
-    baseOled.printf("PSRAM : %u KB\n", ESP.getFreePsram() / 1024);
-    baseOled.printf("Menu  : Item %d/%d\n", selectedMenu + 1, MENU_COUNT);
-    baseOled.printf("Tecla : 0x%02X\n", lastKeyHex);
+    if (currentScreen == AppScreen::MENU) {
+        baseOled.setCursor(0, 15);
+        baseOled.printf("CardKB: %s\n", keyboard.isPresent() ? "OK (0x5F)" : "OFF");
+        baseOled.printf("Radar : %s\n", radar.isConnected() ? "ONLINE" : "AGUARD.");
+        baseOled.printf("PSRAM : %u KB\n", ESP.getFreePsram() / 1024);
+        baseOled.printf("Menu  : Item %d/%d\n", selectedMenu + 1, MENU_COUNT);
+        baseOled.setCursor(0, 55);
+        baseOled.print("FASE 2 - PRONTO");
+    } else {
+        baseOled.setCursor(0, 14);
+        baseOled.printf("RADAR : %s\n", radar.isConnected() ? "ONLINE" : "SEM SINAL");
+        baseOled.printf("ALVOS : %d | Z:%.1fm\n", radar.activeCount(), alertDistM);
+        if (radar.activeCount() > 0) {
+            baseOled.printf("PROX. : %.2f m\n", radar.closestDistanceM());
+        } else {
+            baseOled.println("PROX. : ---");
+        }
+        baseOled.printf("SOM:%s  PKT:%lu\n", buzzerMuted ? "OFF" : "ON ", radar.frameCount());
 
-    baseOled.setCursor(0, 54);
-    baseOled.print("BASE MODE: ATIVO");
+        baseOled.setCursor(0, 54);
+        if (alertZoneNow) {
+            baseOled.print(">> ALERTA PRESENCA <<");
+        } else if (alertHoldOn) {
+            uint32_t rem = alertHoldSec - ((millis() - lastAlertMs) / 1000UL);
+            baseOled.printf("RETENCAO CAM: %lus", rem);
+        } else {
+            baseOled.print("PERIMETRO SEGURO");
+        }
+    }
     baseOled.display();
 #endif
 }
 
-void drawUI() {
-    tft.startWrite();
-    tft.fillScreen(COL_BG);
+void drawMenuScreen() {
+    canvas.fillScreen(COL_BG);
 
     // Cabecalho
-    tft.fillRect(0, 0, 320, 30, COL_PANEL);
-    tft.drawFastHLine(0, 30, 320, COL_GREEN);
-    tft.setTextColor(COL_GREEN, COL_PANEL);
-    tft.setTextSize(2);
-    tft.setCursor(8, 7);
-    tft.print("SOPHIA SENTRY");
+    canvas.fillRect(0, 0, 320, 30, COL_PANEL);
+    canvas.drawFastHLine(0, 30, 320, COL_GREEN);
+    canvas.setTextColor(COL_GREEN, COL_PANEL);
+    canvas.setTextSize(2);
+    canvas.setCursor(8, 7);
+    canvas.print("SOPHIA SENTRY");
 
-    tft.setTextSize(1);
-    tft.setTextColor(COL_AMBER, COL_PANEL);
-    tft.setCursor(220, 11);
-    tft.print(FW_VERSION);
+    canvas.setTextSize(1);
+    canvas.setTextColor(COL_AMBER, COL_PANEL);
+    canvas.setCursor(224, 11);
+    canvas.print(FW_VERSION);
 
-    // Barra de telemetria de hardware
-    tft.setTextColor(COL_TEXT, COL_BG);
-    tft.setCursor(8, 38);
-    tft.printf("PSRAM: %u KB | CardKB: %s | Modo: %s",
-               ESP.getFreePsram() / 1024,
-               keyboard.isPresent() ? "OK" : "OFF",
-               USE_EXPANSION_BASE ? "BASE" : "DIRETO");
-    tft.drawFastHLine(0, 52, 320, COL_DIMGREEN);
+    // Telemetria rapida
+    canvas.setTextColor(COL_TEXT, COL_BG);
+    canvas.setCursor(8, 38);
+    canvas.printf("Radar: %s | CardKB: %s | PSRAM: %uK",
+                  radar.isConnected() ? "ONLINE" : "OFF",
+                  keyboard.isPresent() ? "OK" : "OFF",
+                  ESP.getFreePsram() / 1024);
+    canvas.drawFastHLine(0, 52, 320, COL_DIMGREEN);
 
-    // Menu tatico
+    // Itens do menu
     for (int i = 0; i < MENU_COUNT; i++) {
         int y = 60 + i * 24;
         if (i == selectedMenu) {
-            tft.fillRoundRect(8, y - 2, 304, 20, 3, COL_DIMGREEN);
-            tft.setTextColor(COL_GREEN, COL_DIMGREEN);
-            tft.setCursor(14, y + 4);
-            tft.print("> ");
+            canvas.fillRoundRect(8, y - 2, 304, 20, 3, COL_DIMGREEN);
+            canvas.setTextColor(COL_GREEN, COL_DIMGREEN);
+            canvas.setCursor(14, y + 4);
+            canvas.print("> ");
         } else {
-            tft.setTextColor(COL_TEXT, COL_BG);
-            tft.setCursor(14, y + 4);
-            tft.print("  ");
+            canvas.setTextColor(COL_TEXT, COL_BG);
+            canvas.setCursor(14, y + 4);
+            canvas.print("  ");
         }
-        tft.print(MENU_ITEMS[i]);
+        canvas.print(MENU_ITEMS[i]);
     }
 
-    // Caixa de entrada do Unit CardKB
-    tft.drawRoundRect(8, 162, 304, 52, 4, COL_DIMGREEN);
-    tft.setTextColor(COL_GREEN, COL_BG);
-    tft.setCursor(14, 168);
-    tft.printf("CONSOLE CARDKB (Ultima tecla: 0x%02X)", lastKeyHex);
+    // Console CardKB
+    canvas.drawRoundRect(8, 162, 304, 52, 4, COL_DIMGREEN);
+    canvas.setTextColor(COL_GREEN, COL_BG);
+    canvas.setCursor(14, 168);
+    canvas.printf("CONSOLE CARDKB (Ultima tecla: 0x%02X)", lastKeyHex);
 
-    tft.setTextColor(COL_TEXT, COL_BG);
-    tft.setCursor(14, 184);
-    tft.print("> ");
+    canvas.setTextColor(COL_TEXT, COL_BG);
+    canvas.setCursor(14, 184);
+    canvas.print("> ");
     String visible = inputBuffer;
-    if (visible.length() > 42) {
-        visible = visible.substring(visible.length() - 42);
-    }
-    tft.print(visible);
-    tft.print("_");
+    if (visible.length() > 42) visible = visible.substring(visible.length() - 42);
+    canvas.print(visible);
+    canvas.print("_");
 
-    // Rodape de status
-    tft.fillRect(0, 220, 320, 20, COL_PANEL);
-    tft.drawFastHLine(0, 220, 320, COL_DIMGREEN);
-    tft.setTextColor(COL_AMBER, COL_PANEL);
-    tft.setCursor(8, 226);
-    tft.print(statusMessage);
+    // Rodape
+    canvas.fillRect(0, 220, 320, 20, COL_PANEL);
+    canvas.drawFastHLine(0, 220, 320, COL_DIMGREEN);
+    canvas.setTextColor(COL_AMBER, COL_PANEL);
+    canvas.setCursor(8, 226);
+    canvas.print(statusMessage);
 
-    tft.endWrite();
+    canvas.pushSprite(0, 0);
     updateBaseOled();
 }
 
+void drawRadarScreen() {
+    canvas.fillScreen(COL_BG);
+
+    // 1. Cabecalho tatico superior
+    uint16_t hdrBg = alertZoneNow ? 0x4000 : COL_PANEL;
+    canvas.fillRect(0, 0, 320, 20, hdrBg);
+    canvas.drawFastHLine(0, 20, 320, alertZoneNow ? COL_RED : COL_GREEN);
+
+    canvas.setTextSize(1);
+    canvas.setTextColor(alertZoneNow ? COL_RED : COL_GREEN, hdrBg);
+    canvas.setCursor(6, 6);
+    canvas.print("RADAR 24GHz");
+
+    canvas.setTextColor(COL_TEXT, hdrBg);
+    canvas.setCursor(88, 6);
+    canvas.printf("ESC:%.0fm  ZONA:%.1fm  SOM:%s",
+                  radarScaleM, alertDistM, buzzerMuted ? "OFF" : "ON ");
+
+    canvas.setTextColor(radar.isConnected() ? COL_GREEN : COL_RED, hdrBg);
+    canvas.setCursor(280, 6);
+    canvas.print(radar.isConnected() ? "LINK" : "NO RX");
+
+    // 2. Faixa de status tatico acima do setor
+    canvas.fillRoundRect(4, 24, 220, 18, 3, COL_PANEL);
+    canvas.drawRoundRect(4, 24, 220, 18, 3, alertZoneNow ? COL_RED : COL_DIMGREEN);
+    canvas.setCursor(10, 29);
+    if (!radar.isConnected()) {
+        canvas.setTextColor(COL_RED, COL_PANEL);
+        canvas.print("SEM SINAL DO RADAR (Verif. 5V/TX/RX)");
+    } else if (alertZoneNow) {
+        canvas.setTextColor(COL_RED, COL_PANEL);
+        canvas.printf("ALERTA! ALVO A %.2fm (GATILHO CAM)", radar.closestDistanceM());
+    } else if (alertHoldOn) {
+        uint32_t rem = alertHoldSec - ((millis() - lastAlertMs) / 1000UL);
+        canvas.setTextColor(COL_AMBER, COL_PANEL);
+        canvas.printf("RETENCAO ATIVA: %lus (CAM LIGADA)", rem);
+    } else {
+        canvas.setTextColor(COL_GREEN, COL_PANEL);
+        canvas.printf("VARREDURA ATIVA | ALVOS: %d", radar.activeCount());
+    }
+
+    // 3. Grade polar militar (-60 a +60 graus)
+    const int rings = 4;
+    for (int r = 1; r <= rings; r++) {
+        float radPx = (static_cast<float>(RADAR_R) * r) / rings;
+        drawSectorArc(radPx, -60.0f, 60.0f, (r == rings) ? COL_DIMGREEN : COL_DARKGRID, false);
+
+        // Rotulo de distancia ao longo do eixo central
+        float distLabel = (radarScaleM * r) / rings;
+        int lx, ly;
+        polarToScreen(60.0f, radPx, lx, ly);
+        canvas.setTextColor(COL_MIDGREEN);
+        canvas.setCursor(RADAR_CX + 3, RADAR_CY - static_cast<int>(radPx) + 2);
+        canvas.printf("%.1fm", distLabel);
+    }
+
+    // Linhas radiais de azimute (-60, -30, 0, +30, +60)
+    const float angles[] = {-60.0f, -30.0f, 0.0f, 30.0f, 60.0f};
+    for (float ang : angles) {
+        int ex, ey;
+        polarToScreen(ang, RADAR_R, ex, ey);
+        uint16_t lineCol = (ang == -60.0f || ang == 60.0f) ? COL_DIMGREEN : COL_DARKGRID;
+        canvas.drawLine(RADAR_CX, RADAR_CY, ex, ey, lineCol);
+    }
+
+    // Arco tracejado da Zona de Disparo (Alert Zone)
+    if (alertDistM <= radarScaleM) {
+        float alertR = (alertDistM / radarScaleM) * RADAR_R;
+        drawSectorArc(alertR, -60.0f, 60.0f, alertZoneNow ? COL_RED : COL_AMBER, true);
+    }
+
+    // 4. Feixe de varredura animado com rastro fosforescente
+    if (radar.isConnected()) {
+        for (int t = 4; t >= 1; t--) {
+            float trailAng = sweepDeg - (sweepDir * t * 1.4f);
+            if (trailAng >= -60.0f && trailAng <= 60.0f) {
+                int sx, sy;
+                polarToScreen(trailAng, RADAR_R, sx, sy);
+                uint16_t fadeCol = (t == 1) ? COL_MIDGREEN : COL_DARKGRID;
+                canvas.drawLine(RADAR_CX, RADAR_CY, sx, sy, fadeCol);
+            }
+        }
+        int sx, sy;
+        polarToScreen(sweepDeg, RADAR_R, sx, sy);
+        canvas.drawLine(RADAR_CX, RADAR_CY, sx, sy, COL_GREEN);
+    }
+
+    // Origem do emissor (base do radar)
+    canvas.fillCircle(RADAR_CX, RADAR_CY, 3, COL_GREEN);
+
+    // 5. Desenho dos Alvos (T1, T2, T3) e seus rastros
+    const uint16_t targetCols[3] = {COL_GREEN, COL_CYAN, COL_YELLOW};
+    const float maxMm = radarScaleM * 1000.0f;
+    const float scalePxPerMm = static_cast<float>(RADAR_R) / maxMm;
+
+    for (int i = 0; i < RadarLD2450::MAX_TARGETS; i++) {
+        // Rastro de pontos antigos
+        for (int k = RadarLD2450::TRAIL_LEN - 1; k >= 1; k--) {
+            const TrailPoint &pt = radar.trail(i, k);
+            if (!pt.valid) continue;
+            float xe = mirrorX ? -static_cast<float>(pt.x_mm) : static_cast<float>(pt.x_mm);
+            float ye = static_cast<float>(pt.y_mm);
+            float d  = sqrtf(xe * xe + ye * ye);
+            if (d > maxMm && d > 1.0f) {
+                xe *= (maxMm / d);
+                ye *= (maxMm / d);
+            }
+            int px = constrain(RADAR_CX + static_cast<int>(roundf(xe * scalePxPerMm)), 6, 222);
+            int py = constrain(RADAR_CY - static_cast<int>(roundf(ye * scalePxPerMm)), 58, RADAR_CY);
+            canvas.fillCircle(px, py, 1, COL_MIDGREEN);
+        }
+
+        const RadarTarget &tgt = radar.target(i);
+        if (!tgt.active) continue;
+
+        float xe = mirrorX ? -static_cast<float>(tgt.x_mm) : static_cast<float>(tgt.x_mm);
+        float ye = static_cast<float>(tgt.y_mm);
+        float d  = sqrtf(xe * xe + ye * ye);
+        if (d > maxMm && d > 1.0f) {
+            xe *= (maxMm / d);
+            ye *= (maxMm / d);
+        }
+
+        int px = constrain(RADAR_CX + static_cast<int>(roundf(xe * scalePxPerMm)), 8, 220);
+        int py = constrain(RADAR_CY - static_cast<int>(roundf(ye * scalePxPerMm)), 60, RADAR_CY - 2);
+
+        bool inZone = (tgt.dist_m <= alertDistM);
+        uint16_t col = inZone ? COL_RED : targetCols[i];
+
+        // Alvo com mira tatica
+        canvas.fillCircle(px, py, 4, col);
+        canvas.drawCircle(px, py, 7, col);
+        canvas.drawLine(px - 10, py, px - 5, py, col);
+        canvas.drawLine(px + 5, py, px + 10, py, col);
+
+        canvas.setTextColor(col, COL_BG);
+        canvas.setCursor(px + 9, py - 4);
+        canvas.printf("T%d", i + 1);
+    }
+
+    // Legenda inferior do setor
+    canvas.setTextColor(COL_MIDGREEN, COL_BG);
+    canvas.setCursor(6, 198);
+    canvas.printf("FOV:+-60%c | EIXO X:%s | PKT:%lu",
+                  247, mirrorX ? "INV" : "NOR", radar.frameCount());
+
+    // 6. Painel lateral direito (Telemetria dos 3 alvos)
+    canvas.drawFastVLine(227, 21, 200, COL_DIMGREEN);
+
+    for (int i = 0; i < RadarLD2450::MAX_TARGETS; i++) {
+        int cy = 24 + i * 64;
+        const RadarTarget &tgt = radar.target(i);
+        bool inZone = tgt.active && (tgt.dist_m <= alertDistM);
+        uint16_t borderCol = inZone ? COL_RED : (tgt.active ? targetCols[i] : COL_DARKGRID);
+
+        canvas.fillRoundRect(231, cy, 86, 58, 3, COL_PANEL);
+        canvas.drawRoundRect(231, cy, 86, 58, 3, borderCol);
+
+        canvas.setCursor(236, cy + 5);
+        canvas.setTextColor(tgt.active ? borderCol : COL_DIMGREEN, COL_PANEL);
+        canvas.printf("ALVO T%d %s", i + 1, inZone ? "!" : "");
+
+        canvas.setTextColor(tgt.active ? COL_TEXT : COL_DARKGRID, COL_PANEL);
+        if (tgt.active) {
+            float angDisp = mirrorX ? -tgt.angle_deg : tgt.angle_deg;
+            float spdMs   = tgt.speed_cms / 100.0f;
+            canvas.setCursor(236, cy + 19);
+            canvas.printf("D: %.2f m", tgt.dist_m);
+            canvas.setCursor(236, cy + 32);
+            canvas.printf("A: %+.0f deg", angDisp);
+            canvas.setCursor(236, cy + 45);
+            canvas.printf("V: %+.2fm/s", spdMs);
+        } else {
+            canvas.setCursor(236, cy + 26);
+            canvas.print("-- LIVRE --");
+        }
+    }
+
+    // 7. Rodape de atalhos do CardKB
+    canvas.fillRect(0, 222, 320, 18, COL_PANEL);
+    canvas.drawFastHLine(0, 222, 320, COL_DIMGREEN);
+    canvas.setTextColor(COL_AMBER, COL_PANEL);
+    canvas.setCursor(5, 227);
+    canvas.print("[ESC]Menu [+/-]Zona [R]Esc [M]Som [X]Inv");
+
+    canvas.pushSprite(0, 0);
+}
+
 void executeMenuAction() {
-    beep(2200, 70);
+    beep(2200, 60);
     switch (selectedMenu) {
         case 0:
-            statusMessage = "Radar HLK-LD2450 entra na Fase 2.";
+            currentScreen = AppScreen::RADAR;
+            radar.clearTrails();
+            drawRadarScreen();
+            updateBaseOled();
             break;
         case 1:
             statusMessage = "Camera OV3660 entra na Fase 3.";
@@ -168,12 +436,71 @@ void executeMenuAction() {
             statusMessage = "Wi-Fi Hibrido (STA/AP) entra na Fase 4.";
             break;
         case 3:
-            statusMessage = "Teste OK! Buzzer acionado + I2C re-escaneado.";
+            statusMessage = "Teste OK! Buzzer + Scan I2C executados.";
             beep(1500, 80);
             delay(100);
             beep(2400, 120);
             scanI2C();
             break;
+    }
+}
+
+void handleMenuKey(uint8_t key) {
+    if (key == CardKBKey::UP) {
+        selectedMenu = (selectedMenu - 1 + MENU_COUNT) % MENU_COUNT;
+        beep(1600, 20);
+    } else if (key == CardKBKey::DOWN) {
+        selectedMenu = (selectedMenu + 1) % MENU_COUNT;
+        beep(1400, 20);
+    } else if (key == CardKBKey::ENTER) {
+        if (inputBuffer.length() > 0) {
+            statusMessage = "Enviado: " + inputBuffer;
+            inputBuffer = "";
+            beep(2000, 50);
+        } else {
+            executeMenuAction();
+            return;
+        }
+    } else if (key == CardKBKey::BACKSPACE || key == CardKBKey::DEL) {
+        if (inputBuffer.length() > 0) inputBuffer.remove(inputBuffer.length() - 1);
+        beep(900, 15);
+    } else if (key == CardKBKey::ESC) {
+        inputBuffer = "";
+        statusMessage = "Entrada limpa (ESC).";
+        beep(1000, 30);
+    } else if (key >= 0x20 && key <= 0x7E) {
+        if (inputBuffer.length() < 64) inputBuffer += static_cast<char>(key);
+        beep(2400, 12);
+    }
+    drawMenuScreen();
+}
+
+void handleRadarKey(uint8_t key) {
+    if (key == CardKBKey::ESC) {
+        currentScreen = AppScreen::MENU;
+        statusMessage = "Retornou do Radar Militar.";
+        beep(1200, 40);
+        drawMenuScreen();
+    } else if (key == CardKBKey::UP || key == '+' || key == '=') {
+        alertDistM = min(radarScaleM, alertDistM + 0.5f);
+        beep(1900, 25);
+    } else if (key == CardKBKey::DOWN || key == '-') {
+        alertDistM = max(0.5f, alertDistM - 0.5f);
+        beep(1400, 25);
+    } else if (key == 'm' || key == 'M') {
+        buzzerMuted = !buzzerMuted;
+        if (!buzzerMuted) beep(2000, 40);
+    } else if (key == 'x' || key == 'X') {
+        mirrorX = !mirrorX;
+        radar.clearTrails();
+        beep(1700, 30);
+    } else if (key == 'r' || key == 'R') {
+        if (radarScaleM < 4.0f) radarScaleM = 6.0f;
+        else if (radarScaleM < 7.0f) radarScaleM = 8.0f;
+        else radarScaleM = 3.0f;
+        if (alertDistM > radarScaleM) alertDistM = radarScaleM;
+        radar.clearTrails();
+        beep(1800, 30);
     }
 }
 
@@ -186,16 +513,15 @@ void setup() {
     Serial.printf("PSRAM Total: %u bytes | Livre: %u bytes\n",
                   ESP.getPsramSize(), ESP.getFreePsram());
 
-    // Inicializa I2C em 100 kHz
+    // Inicializa I2C (CardKB + OLED/RTC da Base)
     Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
     Wire.setClock(I2C_CLOCK_HZ);
     scanI2C();
 
-    // Inicializa CardKB
     if (keyboard.begin(Wire, ADDR_CARDKB)) {
-        Serial.println("[CardKB] Inicializado com sucesso em 0x5F.");
+        Serial.println("[CardKB] OK em 0x5F.");
     } else {
-        Serial.println("[CardKB] AVISO: nao encontrado em 0x5F. Verifique cabo Grove IIC.");
+        Serial.println("[CardKB] AVISO: nao encontrado em 0x5F.");
     }
 
 #if USE_EXPANSION_BASE
@@ -204,57 +530,90 @@ void setup() {
     Serial.printf("[OLED Base] %s\n", oledReady ? "OK (0x3C)" : "Nao detectado");
 #endif
 
-    // Inicializa TFT ST7789V em paisagem (320x240)
+    // Inicializa UART do Radar HLK-LD2450
+    radar.begin(Serial1, PIN_RADAR_RX, PIN_RADAR_TX, RADAR_BAUD);
+    Serial.printf("[Radar] UART1 iniciada (RX=GPIO%d, TX=GPIO%d, %lu bps)\n",
+                  PIN_RADAR_RX, PIN_RADAR_TX, RADAR_BAUD);
+
+    // Inicializa TFT ST7789V + Sprite na PSRAM (320x240)
     tft.init();
     tft.setRotation(1);
     tft.setColorDepth(16);
 
+    canvas.setPsram(true);
+    canvas.setColorDepth(16);
+    if (!canvas.createSprite(320, 240)) {
+        Serial.println("[ERRO] Falha ao alocar sprite 320x240 na PSRAM!");
+    }
+
     beep(1800, 60);
-    drawUI();
+    drawMenuScreen();
 }
 
 void loop() {
-    static uint32_t lastPoll = 0;
-    if (millis() - lastPoll >= 30) {
-        lastPoll = millis();
-        uint8_t key = keyboard.readKey();
+    // 1. Leitura continua do radar (nao bloqueante)
+    bool newRadarFrame = radar.update();
 
+    if (newRadarFrame) {
+        alertZoneNow = (radar.activeCount() > 0) && (radar.closestDistanceM() <= alertDistM);
+        if (alertZoneNow) {
+            lastAlertMs = millis();
+        }
+    }
+    alertHoldOn = (lastAlertMs > 0) && ((millis() - lastAlertMs) < (alertHoldSec * 1000UL));
+
+    // Alerta sonoro cadenciado quando houver presenca na zona de disparo
+    if (currentScreen == AppScreen::RADAR && alertZoneNow && !buzzerMuted) {
+        if (millis() - lastSonarBeep >= 750) {
+            lastSonarBeep = millis();
+            beep(2450, 45);
+        }
+    }
+
+    // 2. Leitura do teclado CardKB (a cada 35 ms)
+    static uint32_t lastKeyPoll = 0;
+    if (millis() - lastKeyPoll >= 35) {
+        lastKeyPoll = millis();
+        uint8_t key = keyboard.readKey();
         if (key != CardKBKey::NONE) {
             lastKeyHex = key;
-            Serial.printf("[CardKB] Tecla: 0x%02X ('%c')\n",
-                          key, (key >= 0x20 && key <= 0x7E) ? (char)key : '.');
-
-            if (key == CardKBKey::UP) {
-                selectedMenu = (selectedMenu - 1 + MENU_COUNT) % MENU_COUNT;
-                beep(1600, 20);
-            } else if (key == CardKBKey::DOWN) {
-                selectedMenu = (selectedMenu + 1) % MENU_COUNT;
-                beep(1400, 20);
-            } else if (key == CardKBKey::ENTER) {
-                if (inputBuffer.length() > 0) {
-                    statusMessage = "Enviado: " + inputBuffer;
-                    inputBuffer = "";
-                    beep(2000, 50);
-                } else {
-                    executeMenuAction();
-                }
-            } else if (key == CardKBKey::BACKSPACE || key == CardKBKey::DEL) {
-                if (inputBuffer.length() > 0) {
-                    inputBuffer.remove(inputBuffer.length() - 1);
-                }
-                beep(900, 15);
-            } else if (key == CardKBKey::ESC) {
-                inputBuffer = "";
-                statusMessage = "Entrada limpa (ESC).";
-                beep(1000, 30);
-            } else if (key >= 0x20 && key <= 0x7E) {
-                if (inputBuffer.length() < 64) {
-                    inputBuffer += (char)key;
-                }
-                beep(2400, 12);
+            if (currentScreen == AppScreen::MENU) {
+                handleMenuKey(key);
+            } else {
+                handleRadarKey(key);
             }
+        }
+    }
 
-            drawUI();
+    // 3. Atualizacao da tela do Radar (~20 FPS sem piscar)
+    static uint32_t lastFrameDraw = 0;
+    if (currentScreen == AppScreen::RADAR && (millis() - lastFrameDraw >= 50)) {
+        lastFrameDraw = millis();
+
+        sweepDeg += sweepDir;
+        if (sweepDeg >= 60.0f) {
+            sweepDeg = 60.0f;
+            sweepDir = -fabsf(sweepDir);
+        } else if (sweepDeg <= -60.0f) {
+            sweepDeg = -60.0f;
+            sweepDir = fabsf(sweepDir);
+        }
+
+        drawRadarScreen();
+    }
+
+    // 4. Atualizacao do OLED da Base e log serial (a cada 300 ms)
+    static uint32_t lastAuxUpdate = 0;
+    if (millis() - lastAuxUpdate >= 300) {
+        lastAuxUpdate = millis();
+        updateBaseOled();
+
+        if (currentScreen == AppScreen::RADAR && radar.activeCount() > 0) {
+            const RadarTarget &t1 = radar.target(0);
+            if (t1.active) {
+                Serial.printf("[Radar] Alvos:%d | T1: X=%dmm Y=%dmm D=%.2fm Ang=%+.1f° V=%dcm/s\n",
+                              radar.activeCount(), t1.x_mm, t1.y_mm, t1.dist_m, t1.angle_deg, t1.speed_cms);
+            }
         }
     }
 }
