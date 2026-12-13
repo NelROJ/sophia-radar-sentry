@@ -8,14 +8,31 @@
 
 class CameraOV3660 {
 public:
-    bool begin() {
-        if (!_mutex) {
+    void initMutex() {
+        if (_mutex == nullptr) {
             _mutex = xSemaphoreCreateMutex();
+        }
+    }
+
+    // Liga e inicializa fisicamente o sensor OV3660 sob demanda
+    bool powerOn() {
+        initMutex();
+        if (_mutex == nullptr || xSemaphoreTake(_mutex, pdMS_TO_TICKS(400)) != pdTRUE) {
+            return false;
+        }
+
+        if (_powered) {
+            xSemaphoreGive(_mutex);
+            return true;
+        }
+
+        // Pequeno intervalo apos desligamento recente para estabilidade do barramento
+        uint32_t sinceOff = millis() - _lastPowerOffMs;
+        if (_lastPowerOffMs > 0 && sinceOff < 350) {
+            delay(350 - sinceOff);
         }
 
         camera_config_t config = {};
-
-        // Usa TIMER_1 / CHANNEL_1 para nao conflitar com tone() do buzzer (TIMER_0)
         config.ledc_channel = LEDC_CHANNEL_1;
         config.ledc_timer   = LEDC_TIMER_1;
 
@@ -38,7 +55,7 @@ public:
 
         config.xclk_freq_hz = 20000000;
         config.pixel_format = PIXFORMAT_JPEG;
-        config.frame_size   = FRAMESIZE_QVGA; // 320x240: ideal para TFT + Wi-Fi simultaneos
+        config.frame_size   = FRAMESIZE_QVGA; // 320x240: ideal para TFT + Wi-Fi
         config.jpeg_quality = 14;
         config.fb_count     = psramFound() ? 2 : 1;
         config.fb_location  = psramFound() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
@@ -47,38 +64,75 @@ public:
         esp_err_t err = esp_camera_init(&config);
         if (err != ESP_OK) {
             _lastError = err;
-            _ready = false;
+            _powered   = false;
+            xSemaphoreGive(_mutex);
+            Serial.printf("[Camera] ERRO ao ligar: 0x%X\n", err);
             return false;
         }
 
         sensor_t *s = esp_camera_sensor_get();
-        if (s) {
+        if (s != nullptr) {
             _pid = s->id.PID;
+            s->set_vflip(s, _vflip ? 1 : 0);
+            s->set_hmirror(s, _hmirror ? 1 : 0);
+            s->set_brightness(s, _brightness);
             if (_pid == OV3660_PID) {
-                s->set_vflip(s, 0);      // 0 = corrige imagem de ponta cabeca
-                s->set_hmirror(s, 0);    // mude para 1 se esquerda/direita ficar espelhada
-                s->set_brightness(s, 1);
                 s->set_saturation(s, -1);
-                _vflip      = false;
-                _hmirror    = false;
-                _brightness = 1;
-            } else {
-                _vflip      = (s->status.vflip != 0);
-                _hmirror    = (s->status.hmirror != 0);
-                _brightness = s->status.brightness;
             }
         }
 
-        _ready = true;
+        // Descarta o primeiro quadro para estabilizar exposicao automatica
+        camera_fb_t *warm = esp_camera_fb_get();
+        if (warm != nullptr) {
+            esp_camera_fb_return(warm);
+        }
+
+        _powered   = true;
+        _everReady = true;
         _lastError = ESP_OK;
+        xSemaphoreGive(_mutex);
+        Serial.printf("[Camera] %s LIGADA (PSRAM livre: %u KB)\n",
+                      sensorName(), ESP.getFreePsram() / 1024);
         return true;
     }
 
-    bool isReady() const { return _ready; }
+    // Desliga fisicamente a camera: standby do sensor + para XCLK + libera buffers
+    void powerOff() {
+        initMutex();
+        if (_mutex == nullptr || xSemaphoreTake(_mutex, pdMS_TO_TICKS(400)) != pdTRUE) {
+            return;
+        }
+
+        if (!_powered) {
+            xSemaphoreGive(_mutex);
+            return;
+        }
+
+        sensor_t *s = esp_camera_sensor_get();
+        if (s != nullptr && (_pid == OV3660_PID || _pid == OV5640_PID)) {
+            // Bit 6 do registrador 0x3008 coloca OV3660 e OV5640 em software standby
+            s->set_reg(s, 0x3008, 0x40, 0x40);
+            delay(20);
+        }
+
+        esp_camera_deinit();
+        pinMode(CAM_PIN_XCLK, OUTPUT);
+        digitalWrite(CAM_PIN_XCLK, LOW);
+
+        _powered        = false;
+        _lastPowerOffMs = millis();
+        xSemaphoreGive(_mutex);
+        Serial.printf("[Camera] DESLIGADA (standby frio | PSRAM livre: %u KB)\n",
+                      ESP.getFreePsram() / 1024);
+    }
+
+    bool isPowered() const      { return _powered; }
+    bool isReady() const        { return _powered; }
+    bool everReady() const      { return _everReady; }
     esp_err_t lastError() const { return _lastError; }
 
     const char *sensorName() const {
-        if (!_ready) return "OFF";
+        if (!_powered) return "STANDBY";
         switch (_pid) {
             case OV3660_PID: return "OV3660";
             case OV2640_PID: return "OV2640";
@@ -90,54 +144,53 @@ public:
     // Captura segura para uso simultaneo entre TFT e Streaming HTTP
     bool captureJpegCopy(uint8_t *dst, size_t maxLen, size_t &outLen) {
         outLen = 0;
-        if (!_ready || !_mutex || !dst) return false;
-        if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(250)) != pdTRUE) return false;
+        if (!_powered || _mutex == nullptr || dst == nullptr) return false;
+        if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(200)) != pdTRUE) return false;
 
         bool ok = false;
-        camera_fb_t *fb = esp_camera_fb_get();
-        if (fb) {
-            if (fb->len > 0 && fb->len <= maxLen) {
-                memcpy(dst, fb->buf, fb->len);
-                outLen = fb->len;
-                ok = true;
+        if (_powered) {
+            camera_fb_t *fb = esp_camera_fb_get();
+            if (fb != nullptr) {
+                if (fb->len > 0 && fb->len <= maxLen) {
+                    memcpy(dst, fb->buf, fb->len);
+                    outLen = fb->len;
+                    ok = true;
+                }
+                esp_camera_fb_return(fb);
             }
-            esp_camera_fb_return(fb);
         }
         xSemaphoreGive(_mutex);
         return ok;
     }
 
     bool toggleVFlip() {
-        if (!_mutex || xSemaphoreTake(_mutex, pdMS_TO_TICKS(200)) != pdTRUE) return _vflip;
-        sensor_t *s = esp_camera_sensor_get();
-        if (s) {
-            _vflip = !_vflip;
-            s->set_vflip(s, _vflip ? 1 : 0);
+        _vflip = !_vflip;
+        if (_powered && _mutex != nullptr && xSemaphoreTake(_mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+            sensor_t *s = esp_camera_sensor_get();
+            if (s != nullptr) s->set_vflip(s, _vflip ? 1 : 0);
+            xSemaphoreGive(_mutex);
         }
-        xSemaphoreGive(_mutex);
         return _vflip;
     }
 
     bool toggleHMirror() {
-        if (!_mutex || xSemaphoreTake(_mutex, pdMS_TO_TICKS(200)) != pdTRUE) return _hmirror;
-        sensor_t *s = esp_camera_sensor_get();
-        if (s) {
-            _hmirror = !_hmirror;
-            s->set_hmirror(s, _hmirror ? 1 : 0);
+        _hmirror = !_hmirror;
+        if (_powered && _mutex != nullptr && xSemaphoreTake(_mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+            sensor_t *s = esp_camera_sensor_get();
+            if (s != nullptr) s->set_hmirror(s, _hmirror ? 1 : 0);
+            xSemaphoreGive(_mutex);
         }
-        xSemaphoreGive(_mutex);
         return _hmirror;
     }
 
     int cycleBrightness() {
-        if (!_mutex || xSemaphoreTake(_mutex, pdMS_TO_TICKS(200)) != pdTRUE) return _brightness;
-        sensor_t *s = esp_camera_sensor_get();
-        if (s) {
-            _brightness++;
-            if (_brightness > 2) _brightness = -2;
-            s->set_brightness(s, _brightness);
+        _brightness++;
+        if (_brightness > 2) _brightness = -2;
+        if (_powered && _mutex != nullptr && xSemaphoreTake(_mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+            sensor_t *s = esp_camera_sensor_get();
+            if (s != nullptr) s->set_brightness(s, _brightness);
+            xSemaphoreGive(_mutex);
         }
-        xSemaphoreGive(_mutex);
         return _brightness;
     }
 
@@ -146,11 +199,13 @@ public:
     int  brightness() const { return _brightness; }
 
 private:
-    SemaphoreHandle_t _mutex      = nullptr;
-    bool              _ready      = false;
-    esp_err_t         _lastError  = ESP_FAIL;
-    uint16_t          _pid        = 0;
-    bool              _vflip      = false;
-    bool              _hmirror    = false;
-    int               _brightness = 0;
+    SemaphoreHandle_t _mutex          = nullptr;
+    bool              _powered        = false;
+    bool              _everReady      = false;
+    esp_err_t         _lastError      = ESP_OK;
+    uint16_t          _pid            = 0;
+    uint32_t          _lastPowerOffMs = 0;
+    bool              _vflip          = false; // 0 = orientacao correta na sua montagem
+    bool              _hmirror        = false;
+    int               _brightness     = 1;
 };

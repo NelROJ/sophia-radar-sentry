@@ -22,18 +22,20 @@
 #endif
 
 struct AppSettings {
-    float    radarScaleM    = 6.0f;  // Escala visual: 3m, 6m ou 8m
-    float    alertMinDistM  = 0.75f; // Zona morta minima
-    float    alertDistM     = 3.0f;  // Distancia maxima de disparo
-    uint32_t alertHoldSec   = 15;    // Tempo de retencao da camera apos deteccao (s)
-    bool     autoCamEnabled = false; // Inicia manual (tecla A ativa automatico)
-    bool     sdAutoRec      = true;  // Grava foto automatica no SD ao detectar presenca (tecla G)
-    bool     buzzerMuted    = false;
-    bool     mirrorX        = false;
+    float    radarScaleM         = 6.0f;  // Escala visual: 3m, 6m ou 8m
+    float    alertMinDistM       = 0.75f; // Somente ativa camera com deteccao > 75 cm
+    float    alertDistM          = 3.0f;  // Distancia maxima de disparo
+    float    frontalHalfAngleDeg = 35.0f; // Cone frontal de deteccao (+-35 graus)
+    uint32_t alertHoldSec        = 15;    // Tempo para desligar a camera apos alvo sair (s)
+    bool     autoCamEnabled      = true;  // Sentinela frontal armado (camera inicia OFF)
+    bool     sdAutoRec           = true;  // Grava foto automatica no SD durante alerta
+    bool     audioAutoRec        = true;  // Grava clipe .WAV (5s) ao iniciar alerta
+    bool     buzzerMuted         = false;
+    bool     mirrorX             = false;
 
-    bool     useApMode      = true;  // true = AP proprio | false = Wi-Fi local/Hotspot
-    String   wifiSsid       = "";
-    String   wifiPass       = "";
+    bool     useApMode           = true;  // true = AP proprio | false = Wi-Fi local/Hotspot
+    String   wifiSsid            = "";
+    String   wifiPass            = "";
 };
 
 class SettingsStore {
@@ -46,17 +48,19 @@ public:
             return;
         }
 
-        s.radarScaleM    = prefs.getFloat("scaleM", 6.0f);
-        s.alertMinDistM  = prefs.getFloat("minM", 0.75f);
-        s.alertDistM     = prefs.getFloat("maxM", 3.0f);
-        s.alertHoldSec   = prefs.getUInt("holdS", 15);
-        s.autoCamEnabled = prefs.getBool("autoCam", false);
-        s.sdAutoRec      = prefs.getBool("sdRec", true);
-        s.buzzerMuted    = prefs.getBool("mute", false);
-        s.mirrorX        = prefs.getBool("mirrorX", false);
-        s.useApMode      = prefs.getBool("apMode", true);
-        s.wifiSsid       = prefs.getString("ssid", "");
-        s.wifiPass       = prefs.getString("pass", "");
+        s.radarScaleM         = prefs.getFloat("scaleM", 6.0f);
+        s.alertMinDistM       = prefs.getFloat("minM", 0.75f);
+        s.alertDistM          = prefs.getFloat("maxM", 3.0f);
+        s.frontalHalfAngleDeg = prefs.getFloat("frontDeg", 35.0f);
+        s.alertHoldSec        = prefs.getUInt("holdS", 15);
+        s.autoCamEnabled      = prefs.getBool("autoCam", true);
+        s.sdAutoRec           = prefs.getBool("sdRec", true);
+        s.audioAutoRec        = prefs.getBool("audRec", true);
+        s.buzzerMuted         = prefs.getBool("mute", false);
+        s.mirrorX             = prefs.getBool("mirrorX", false);
+        s.useApMode           = prefs.getBool("apMode", true);
+        s.wifiSsid            = prefs.getString("ssid", "");
+        s.wifiPass            = prefs.getString("pass", "");
         prefs.end();
 
         if (s.wifiSsid.length() == 0) {
@@ -72,9 +76,11 @@ public:
         prefs.putFloat("scaleM", s.radarScaleM);
         prefs.putFloat("minM", s.alertMinDistM);
         prefs.putFloat("maxM", s.alertDistM);
+        prefs.putFloat("frontDeg", s.frontalHalfAngleDeg);
         prefs.putUInt("holdS", s.alertHoldSec);
         prefs.putBool("autoCam", s.autoCamEnabled);
         prefs.putBool("sdRec", s.sdAutoRec);
+        prefs.putBool("audRec", s.audioAutoRec);
         prefs.putBool("mute", s.buzzerMuted);
         prefs.putBool("mirrorX", s.mirrorX);
         prefs.putBool("apMode", s.useApMode);
@@ -90,10 +96,12 @@ public:
     }
 
     static void clamp(AppSettings &s) {
-        s.radarScaleM   = clampFloat(s.radarScaleM, 3.0f, 8.0f);
-        s.alertDistM    = clampFloat(s.alertDistM, 0.5f, s.radarScaleM);
-        float maxMin    = (s.alertDistM > 0.25f) ? (s.alertDistM - 0.25f) : 0.0f;
-        s.alertMinDistM = clampFloat(s.alertMinDistM, 0.0f, maxMin);
+        s.radarScaleM         = clampFloat(s.radarScaleM, 3.0f, 8.0f);
+        s.alertDistM          = clampFloat(s.alertDistM, 1.00f, s.radarScaleM);
+        float maxMin          = s.alertDistM - 0.25f;
+        if (maxMin < 0.75f) maxMin = 0.75f;
+        s.alertMinDistM       = clampFloat(s.alertMinDistM, 0.75f, maxMin); // Garante > 75 cm
+        s.frontalHalfAngleDeg = clampFloat(s.frontalHalfAngleDeg, 15.0f, 60.0f);
     }
 
 private:

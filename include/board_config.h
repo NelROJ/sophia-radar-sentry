@@ -7,8 +7,13 @@
 #define USE_EXPANSION_BASE 1
 #endif
 
+// 0 = Microfone em modo ambiente (.WAV) | 1 = Modelo Edge Impulse em lib/
+#ifndef ENABLE_VOICE_MODEL
+#define ENABLE_VOICE_MODEL 0
+#endif
+
 #define FW_PROJECT_NAME "SOPHIA RADAR SENTRY"
-#define FW_VERSION      "v1.0 - FASE 5"
+#define FW_VERSION      "v1.1 - FASE 6"
 
 // === Barramento I2C (CardKB v1.1 + OLED/RTC da Base) ===
 constexpr int PIN_I2C_SDA = 5;            // D4 (GPIO5)
@@ -37,6 +42,15 @@ constexpr uint32_t RADAR_BAUD = 256000; // Padrao de fabrica do HLK-LD2450
 
 // === Buzzer Passivo (integrado em D3 na Expansion Base; opcional na direta) ===
 constexpr int PIN_BUZZER = 4; // D3 (GPIO4)
+
+// === Microfone Digital PDM Integrado (Placa XIAO ESP32-S3 Sense) ===
+constexpr int PIN_MIC_CLK  = 42; // PDM Clock
+constexpr int PIN_MIC_DATA = 41; // PDM Data
+
+// === Protecao Termica do ESP32-S3 (Sensor Interno temperatureRead()) ===
+constexpr float TEMP_WARN_C   = 68.0f; // Alerta visual ambar
+constexpr float TEMP_CUTOFF_C = 75.0f; // Desligamento automatico de emergencia da camera
+constexpr float TEMP_RESUME_C = 65.0f; // Histerese: so libera camera apos esfriar abaixo de 65 C
 
 // === Camera OV3660 Integrada (Conector B2B - XIAO ESP32-S3 Sense) ===
 constexpr int CAM_PIN_PWDN  = -1;

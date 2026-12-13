@@ -42,7 +42,7 @@ public:
         ensureCsvHeader();
 
         _ready = true;
-        Serial.printf("[SD] Pronto! Capacidade: %lu MB | Fotos existentes: %lu | Proximo: IMG_%04lu.JPG\n",
+        Serial.printf("[SD] Pronto! Capacidade: %lu MB | Fotos: %lu | Proximo: IMG_%04lu.JPG\n",
                       static_cast<unsigned long>(_cardMb),
                       static_cast<unsigned long>(_savedCount),
                       static_cast<unsigned long>(_nextIdx));
@@ -89,6 +89,14 @@ public:
         return true;
     }
 
+    // Registra eventos de sistema (ex.: OVERHEAT, AUDIO, VOZ) no mesmo events.csv
+    bool logEvent(const char *reason, float distM, float angleDeg,
+                  const char *detail, size_t bytes = 0) {
+        if (!_ready) return false;
+        appendEventCsv(reason, distM, angleDeg, detail ? detail : "-", bytes);
+        return true;
+    }
+
 private:
     bool     _ready      = false;
     uint32_t _cardMb     = 0;
@@ -103,7 +111,7 @@ private:
     static String currentTimestamp() {
         char ts[32];
 
-        // 1. Tenta horario sincronizado via NTP (quando em Wi-Fi STA com internet)
+        // 1. Tenta horario sincronizado via NTP (Wi-Fi STA com internet)
         time_t now = time(nullptr);
         if (now > 1700000000L) {
             struct tm tmInfo;
@@ -172,25 +180,26 @@ private:
         if (!SD.exists("/sentry/events.csv")) {
             File f = SD.open("/sentry/events.csv", FILE_WRITE);
             if (f) {
-                f.println("timestamp,motivo,distancia_m,angulo_deg,arquivo,bytes");
+                f.println("timestamp,motivo,distancia_m,angulo_deg,arquivo_ou_detalhe,bytes");
                 f.close();
             }
         }
     }
 
     void appendEventCsv(const char *reason, float distM, float angleDeg,
-                        const char *path, size_t jpgLen) {
+                        const char *detail, size_t bytes) {
         File f = SD.open("/sentry/events.csv", FILE_APPEND);
         if (!f) return;
 
         String ts = currentTimestamp();
-        char line[140];
+        char line[160];
         snprintf(line, sizeof(line), "%s,%s,%.2f,%.1f,%s,%u",
-                 ts.c_str(), reason,
+                 ts.c_str(),
+                 reason ? reason : "EVENTO",
                  static_cast<double>(distM),
                  static_cast<double>(angleDeg),
-                 path,
-                 static_cast<unsigned>(jpgLen));
+                 detail ? detail : "-",
+                 static_cast<unsigned>(bytes));
         f.println(line);
         f.close();
     }

@@ -1,6 +1,7 @@
 #pragma once
 #include <Arduino.h>
 #include <WiFi.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <esp_http_server.h>
@@ -13,19 +14,28 @@
 #include "web_ui.h"
 
 struct TelemetrySnapshot {
-    bool        radarConnected = false;
-    uint32_t    frameCount     = 0;
+    bool        radarConnected      = false;
+    uint32_t    frameCount          = 0;
     RadarTarget targets[RadarLD2450::MAX_TARGETS];
-    bool        alertZoneNow   = false;
-    bool        alertHoldOn    = false;
-    uint32_t    holdRemSec     = 0;
-    float       radarScaleM    = 6.0f;
-    float       alertMinDistM  = 0.75f;
-    float       alertDistM     = 3.0f;
-    bool        autoCamEnabled = false;
-    bool        buzzerMuted    = false;
-    bool        mirrorX        = false;
-    bool        camReady       = false;
+    bool        alertZoneNow        = false;
+    bool        alertHoldOn         = false;
+    uint32_t    holdRemSec          = 0;
+    float       radarScaleM         = 6.0f;
+    float       alertMinDistM       = 0.75f;
+    float       alertDistM          = 3.0f;
+    float       frontalHalfAngleDeg = 35.0f;
+    bool        autoCamEnabled      = true;
+    bool        buzzerMuted         = false;
+    bool        mirrorX             = false;
+    bool        camPowered          = false;
+    float       chipTempC           = 0.0f;
+    bool        thermalWarn         = false;
+    bool        thermalLockout      = false;
+    uint8_t     micLevelPct         = 0;
+    bool        micRecording        = false;
+    uint32_t    sdCount             = 0;
+    uint32_t    wavCount            = 0;
+    char        voiceLabel[28]      = "Modo WAV";
 };
 
 struct WebConfigPatch {
@@ -34,14 +44,20 @@ struct WebConfigPatch {
     float minM      = 0.75f;
     bool  hasMax    = false;
     float maxM      = 3.0f;
+    bool  hasFront  = false;
+    float frontDeg  = 35.0f;
     bool  hasScale  = false;
     float scaleM    = 6.0f;
     bool  hasAuto   = false;
-    bool  autoCam   = false;
+    bool  autoCam   = true;
     bool  hasMute   = false;
     bool  mute      = false;
     bool  hasMirror = false;
     bool  mirrorX   = false;
+    bool  hasCamCmd = false;
+    int   camCmd    = 0; // 0 = desligar camera + desarmar auto | 1 = ligar camera manual
+    bool  reqPhoto  = false;
+    bool  reqWav    = false;
 };
 
 class WebPortal {
@@ -65,7 +81,7 @@ public:
 
         if (!cfg.useApMode && cfg.wifiSsid.length() > 0) {
             WiFi.mode(WIFI_STA);
-            WiFi.setTxPower(WIFI_POWER_11dBm); // Reduz picos de corrente nos 5V do radar
+            WiFi.setTxPower(WIFI_POWER_11dBm); // Estabiliza 5V do radar
             WiFi.begin(cfg.wifiSsid.c_str(), cfg.wifiPass.c_str());
 
             uint32_t startMs = millis();
@@ -231,25 +247,36 @@ private:
             xSemaphoreGive(self->_mutex);
         }
 
-        char json[1024];
+        char json[1280];
         size_t pos = 0;
 
         int n = snprintf(
             json, sizeof(json),
             "{\"connected\":%s,\"pkt\":%lu,\"scaleM\":%.1f,\"minM\":%.2f,\"maxM\":%.1f,"
-            "\"autoCam\":%s,\"mute\":%s,\"mirrorX\":%s,\"alertNow\":%s,\"holdRem\":%lu,"
-            "\"camReady\":%s,\"targets\":[",
+            "\"frontDeg\":%.0f,\"autoCam\":%s,\"mute\":%s,\"mirrorX\":%s,\"alertNow\":%s,"
+            "\"holdRem\":%lu,\"camPowered\":%s,\"tempC\":%.1f,\"thermalWarn\":%s,"
+            "\"thermalLock\":%s,\"micPct\":%u,\"micRec\":%s,\"sdCount\":%lu,"
+            "\"wavCount\":%lu,\"voiceLabel\":\"%s\",\"targets\":[",
             snap.radarConnected ? "true" : "false",
             static_cast<unsigned long>(snap.frameCount),
             static_cast<double>(snap.radarScaleM),
             static_cast<double>(snap.alertMinDistM),
             static_cast<double>(snap.alertDistM),
+            static_cast<double>(snap.frontalHalfAngleDeg),
             snap.autoCamEnabled ? "true" : "false",
             snap.buzzerMuted ? "true" : "false",
             snap.mirrorX ? "true" : "false",
             snap.alertZoneNow ? "true" : "false",
             static_cast<unsigned long>(snap.holdRemSec),
-            snap.camReady ? "true" : "false");
+            snap.camPowered ? "true" : "false",
+            static_cast<double>(snap.chipTempC),
+            snap.thermalWarn ? "true" : "false",
+            snap.thermalLockout ? "true" : "false",
+            static_cast<unsigned>(snap.micLevelPct),
+            snap.micRecording ? "true" : "false",
+            static_cast<unsigned long>(snap.sdCount),
+            static_cast<unsigned long>(snap.wavCount),
+            snap.voiceLabel);
 
         if (n > 0 && static_cast<size_t>(n) < sizeof(json)) {
             pos = static_cast<size_t>(n);
@@ -258,8 +285,9 @@ private:
         for (int i = 0; i < RadarLD2450::MAX_TARGETS; i++) {
             if (pos + 4 >= sizeof(json)) break;
             const RadarTarget &t = snap.targets[i];
-            bool ignored = t.active && (t.dist_m < snap.alertMinDistM);
-            bool inZone  = t.active && !ignored && (t.dist_m <= snap.alertDistM);
+            bool ignored = t.active && (t.dist_m <= snap.alertMinDistM);
+            bool frontal = t.active && (fabsf(t.angle_deg) <= snap.frontalHalfAngleDeg);
+            bool inZone  = t.active && !ignored && frontal && (t.dist_m <= snap.alertDistM);
 
             n = snprintf(
                 json + pos, sizeof(json) - pos,
@@ -293,7 +321,7 @@ private:
         WebPortal *self = instanceRef();
         if (self == nullptr || self->_mutex == nullptr) return ESP_FAIL;
 
-        char query[160];
+        char query[180];
         memset(query, 0, sizeof(query));
 
         if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
@@ -301,34 +329,34 @@ private:
             if (xSemaphoreTake(self->_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
                 WebConfigPatch &p = self->_patch;
                 if (httpd_query_key_value(query, "min", val, sizeof(val)) == ESP_OK) {
-                    p.hasMin = true;
-                    p.minM = static_cast<float>(atof(val));
-                    p.pending = true;
+                    p.hasMin = true; p.minM = static_cast<float>(atof(val)); p.pending = true;
                 }
                 if (httpd_query_key_value(query, "max", val, sizeof(val)) == ESP_OK) {
-                    p.hasMax = true;
-                    p.maxM = static_cast<float>(atof(val));
-                    p.pending = true;
+                    p.hasMax = true; p.maxM = static_cast<float>(atof(val)); p.pending = true;
+                }
+                if (httpd_query_key_value(query, "front", val, sizeof(val)) == ESP_OK) {
+                    p.hasFront = true; p.frontDeg = static_cast<float>(atof(val)); p.pending = true;
                 }
                 if (httpd_query_key_value(query, "scale", val, sizeof(val)) == ESP_OK) {
-                    p.hasScale = true;
-                    p.scaleM = static_cast<float>(atof(val));
-                    p.pending = true;
+                    p.hasScale = true; p.scaleM = static_cast<float>(atof(val)); p.pending = true;
                 }
                 if (httpd_query_key_value(query, "auto", val, sizeof(val)) == ESP_OK) {
-                    p.hasAuto = true;
-                    p.autoCam = (atoi(val) != 0);
-                    p.pending = true;
+                    p.hasAuto = true; p.autoCam = (atoi(val) != 0); p.pending = true;
                 }
                 if (httpd_query_key_value(query, "mute", val, sizeof(val)) == ESP_OK) {
-                    p.hasMute = true;
-                    p.mute = (atoi(val) != 0);
-                    p.pending = true;
+                    p.hasMute = true; p.mute = (atoi(val) != 0); p.pending = true;
                 }
                 if (httpd_query_key_value(query, "mirror", val, sizeof(val)) == ESP_OK) {
-                    p.hasMirror = true;
-                    p.mirrorX = (atoi(val) != 0);
-                    p.pending = true;
+                    p.hasMirror = true; p.mirrorX = (atoi(val) != 0); p.pending = true;
+                }
+                if (httpd_query_key_value(query, "cam", val, sizeof(val)) == ESP_OK) {
+                    p.hasCamCmd = true; p.camCmd = atoi(val); p.pending = true;
+                }
+                if (httpd_query_key_value(query, "photo", val, sizeof(val)) == ESP_OK) {
+                    p.reqPhoto = true; p.pending = true;
+                }
+                if (httpd_query_key_value(query, "wav", val, sizeof(val)) == ESP_OK) {
+                    p.reqWav = true; p.pending = true;
                 }
                 xSemaphoreGive(self->_mutex);
             }
@@ -340,16 +368,15 @@ private:
 
     static esp_err_t handleStream(httpd_req_t *req) {
         WebPortal *self = instanceRef();
-        if (self == nullptr || self->_camera == nullptr || !self->_camera->isReady()) {
-            httpd_resp_send_500(req);
-            return ESP_FAIL;
+        if (self == nullptr || self->_camera == nullptr || !self->_camera->isPowered()) {
+            httpd_resp_set_status(req, "503 Service Unavailable");
+            httpd_resp_send(req, "Camera em standby frio", HTTPD_RESP_USE_STRLEN);
+            return ESP_OK;
         }
 
         constexpr size_t MAX_JPG = 65536;
         uint8_t *jpgBuf = static_cast<uint8_t *>(ps_malloc(MAX_JPG));
-        if (jpgBuf == nullptr) {
-            jpgBuf = static_cast<uint8_t *>(malloc(MAX_JPG));
-        }
+        if (jpgBuf == nullptr) jpgBuf = static_cast<uint8_t *>(malloc(MAX_JPG));
         if (jpgBuf == nullptr) {
             httpd_resp_send_500(req);
             return ESP_FAIL;
@@ -366,7 +393,7 @@ private:
         esp_err_t res = ESP_OK;
         char partHdr[64];
 
-        while (true) {
+        while (self->_camera->isPowered()) {
             size_t jpgLen = 0;
             if (self->_camera->captureJpegCopy(jpgBuf, MAX_JPG, jpgLen) && jpgLen > 0) {
                 res = httpd_resp_send_chunk(req, STREAM_BOUND, strlen(STREAM_BOUND));

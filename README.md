@@ -1,13 +1,14 @@
 # Sophia Radar Sentry
 
-Sistema embarcado de detecção de presença humana, vigilância em tempo real e registro em cartão microSD construído com **Seeed Studio XIAO ESP32-S3 Sense**, radar de ondas milimétricas **24 GHz (HLK-LD2450)**, display **TFT 2.0" ST7789V** e teclado **M5Stack Unit CardKB v1.1**.
+Sistema embarcado de detecção de presença humana, vigilância sob demanda, proteção térmica e gravação de áudio ambiente construído com **Seeed Studio XIAO ESP32-S3 Sense**, radar **24 GHz (HLK-LD2450)**, display **TFT 2.0" ST7789V** e teclado **M5Stack Unit CardKB v1.1**.
 
-## Recursos Principais
-- **Radar Militar em Tempo Real (24 GHz):** rastreamento de até 3 alvos simultâneos, zona de alerta máxima e zona morta mínima configuráveis (salvas na NVS).
-- **Câmera OV3660 + Gatilho Automático:** preview local no TFT 2.0" com HUD tático e acionamento automático por presença com tempo de retenção.
-- **Wi-Fi Híbrido (AP Próprio ou STA/Hotspot):** painel web responsivo acessível pelo navegador do celular com radar espelhado e streaming MJPEG ao vivo.
-- **Registro no MicroSD:** salvamento automático ou manual de fotos JPEG (`/sentry/IMG_XXXX.JPG`) e relatório de eventos (`/sentry/events.csv`) com carimbo de data/hora via NTP ou RTC.
-- **Montagem Flexível:** suporte à **Seeed Studio Expansion Board Base** (`USE_EXPANSION_BASE=1`) ou montagem direta compacta (`USE_EXPANSION_BASE=0`).
+## Recursos Principais (v1.1)
+- **Radar Militar 24 GHz com Cone Frontal:** rastreamento de até 3 alvos simultâneos; a câmera é ativada somente em detecção frontal acima de 75 cm (`> 0,75 m`, cone ajustável com padrão `±35°`).
+- **Câmera OV3660 / OV5640 em Standby Frio + Corte em 1 Toque:** inicia fisicamente desligada para economizar energia e reduzir aquecimento. Pode ser desligada instantaneamente pela tecla **`0`** no CardKB ou pelo botão vermelho **`DESLIGAR CÂMERA`** no painel web.
+- **Proteção contra Sobreaquecimento:** monitora a temperatura interna do ESP32-S3, emite aviso em `68 °C`, desliga automaticamente a câmera em `75 °C` (registrando `OVERHEAT` no `events.csv`) e libera a religação abaixo de `65 °C`.
+- **Wi-Fi Híbrido (AP Próprio ou STA/Hotspot):** painel web responsivo acessível pelo navegador do celular com radar espelhado, streaming MJPEG sob demanda, nível de microfone e controles completos.
+- **MicroSD + Áudio Ambiente (`.WAV`):** grava fotos `/sentry/IMG_XXXX.JPG`, clipes de áudio ambiente `/sentry/AUD_XXXX.WAV` (16 kHz / 16 bits / 5 s) usando o microfone PDM integrado da placa Sense e relatório `/sentry/events.csv`.
+- **Base Opcional para Comandos de Voz Offline:** o firmware inclui gancho pronto para modelos TinyML do Edge Impulse (`-DENABLE_VOICE_MODEL=1` no `platformio.ini`), desabilitado por padrão para manter a compilação rápida e o sistema leve.
 
 ## Hardware e Pinagem (XIAO ESP32-S3 Sense)
 - **I2C (`0x5F` CardKB, `0x3C` OLED Base, `0x51` RTC Base):** `D4` (SDA / GPIO5), `D5` (SCL / GPIO6)
@@ -15,23 +16,17 @@ Sistema embarcado de detecção de presença humana, vigilância em tempo real e
 - **Controles TFT ST7789V:** `D0` (CS / GPIO1), `D1` (DC / GPIO2), `D2` (RST / GPIO3)
 - **MicroSD (Slot da Placa Sense):** `GPIO21` (CS interno; manter vazio o slot SD da Expansion Base)
 - **Radar HLK-LD2450 (UART 256000 bps, 5 V):** `D6` (TX / GPIO43 → RX radar), `D7` (RX / GPIO44 → TX radar)
+- **Microfone Digital PDM Integrado (Sense):** `GPIO42` (CLK), `GPIO41` (DATA)
 - **Buzzer Passivo (Expansion Base):** `D3` (GPIO4)
 
-## Atalhos Principais no Unit CardKB v1.1
-- **Menu:** `1` Radar | `2` Câmera | `3` Wi-Fi/AP | `4` Teste Buzzer + SD
-- **Radar:** `C` Câmera | `K` ou `Espaço` Foto manual no SD | `G` Gravação automática SD ON/OFF | `A` AutoCam ON/OFF | `↑/↓` Zona máxima | `←/→` Zona mínima | `R` Escala (3/6/8 m) | `M` Som | `X` Espelhar eixo X
-- **Câmera:** `R` Radar | `K` ou `Espaço` Foto manual no SD | `G` Gravação automática SD ON/OFF | `A` AutoCam ON/OFF | `V` Flip vertical | `H` Espelho horizontal | `B` Brilho
-- **Wi-Fi/AP:** `F` Buscar redes 2,4 GHz | `1`–`5` Selecionar rede | `S` Digitar SSID | `P` Digitar senha | `C` Conectar STA | `A` Ativar Modo AP
-
-## Progresso do Desenvolvimento
-- [x] **Fase 1:** Estrutura PlatformIO, Display TFT ST7789V, Teclado CardKB e suporte à Expansion Board Base
-- [x] **Fase 2:** Integração do Radar HLK-LD2450 e interface de radar militar em tempo real
-- [x] **Fase 3:** Acionamento da câmera OV3660 e visualização local na tela TFT
-- [x] **Fase 4:** Wi-Fi híbrido (STA/Hotspot/AP), zona morta mínima e transmissão ao vivo para navegador no celular
-- [x] **Fase 5:** Gravação automática/manual no cartão microSD, log `events.csv` e documentação final
+## Atalhos Rápidos no Unit CardKB v1.1
+- **Global (qualquer tela fora da edição Wi-Fi):** **`0`** desliga a câmera imediatamente e desarma o modo automático.
+- **Radar:** `C` Ligar Câmera | `A` Armar/Desarmar Sentinela Frontal | `K`/`Espaço` Foto SD | `W` Gravar Áudio 5s (`.WAV`) | `G` AutoFoto SD | `↑/↓` Zona Máx | `←/→` Zona Mín (`≥ 0,75 m`) | `F` Cone Frontal (`±25°` a `±60°`) | `R` Escala | `M` Som | `X` Espelhar X
+- **Câmera:** `0` Desligar tudo | `R` Voltar ao Radar (standby frio) | `K`/`Espaço` Foto SD | `W` Áudio 5s | `V` Flip | `H` Espelho | `B` Brilho
+- **Wi-Fi/AP:** `F` Buscar redes 2,4 GHz | `1`–`5` Escolher | `S` SSID | `P` Senha | `C` Conectar STA | `A` Modo AP
 
 ## Segurança de Credenciais
-As credenciais de Wi-Fi ficam armazenadas apenas na memória interna (NVS) do ESP32 ou em `include/secrets.h` (ignorado pelo `.gitignore`), nunca no histórico público do repositório.
+As credenciais de Wi-Fi ficam armazenadas apenas na memória interna (NVS) do ESP32 ou em `include/secrets.h` (ignorado pelo `.gitignore`), nunca no repositório público.
 
 ## Licença
 Distribuído sob a licença MIT. Consulte `LICENSE`.
