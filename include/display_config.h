@@ -14,7 +14,6 @@ public:
             auto cfg = _bus_instance.config();
             cfg.spi_host    = SPI2_HOST;
             cfg.spi_mode    = 0;
-            // 27 MHz oferece otima estabilidade com jumpers na bancada.
             cfg.freq_write  = 27000000;
             cfg.freq_read   = 16000000;
             cfg.spi_3wire   = false;
@@ -23,7 +22,7 @@ public:
 
             cfg.pin_sclk = PIN_TFT_SCLK;
             cfg.pin_mosi = PIN_TFT_MOSI;
-            cfg.pin_miso = -1; // Liberado para compartilhar SPI com microSD na Fase 5
+            cfg.pin_miso = PIN_TFT_MISO; // Compartilhado com MicroSD da placa Sense
             cfg.pin_dc   = PIN_TFT_DC;
 
             _bus_instance.config(cfg);
@@ -44,8 +43,8 @@ public:
             cfg.dummy_read_pixel = 8;
             cfg.dummy_read_bits  = 1;
             cfg.readable         = false;
-            cfg.invert           = true;  // Padrao ST7789V2; mude para false se cores inverterem
-            cfg.rgb_order        = false; // Mude para true se vermelho e azul trocarem
+            cfg.invert           = true;
+            cfg.rgb_order        = false;
             cfg.dlen_16bit       = false;
             cfg.bus_shared       = true;
 

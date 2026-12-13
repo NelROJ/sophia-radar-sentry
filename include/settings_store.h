@@ -8,7 +8,6 @@
 #include "secrets.example.h"
 #endif
 
-// Garante valores padrao mesmo que secrets.h nao defina todas as macros
 #ifndef DEFAULT_WIFI_SSID
 #define DEFAULT_WIFI_SSID "SUA_REDE_WIFI"
 #endif
@@ -24,14 +23,15 @@
 
 struct AppSettings {
     float    radarScaleM    = 6.0f;  // Escala visual: 3m, 6m ou 8m
-    float    alertMinDistM  = 0.75f; // Zona morta minima (ignora ecos muito proximos/traseiros)
-    float    alertDistM     = 3.0f;  // Distancia maxima de disparo da camera
+    float    alertMinDistM  = 0.75f; // Zona morta minima
+    float    alertDistM     = 3.0f;  // Distancia maxima de disparo
     uint32_t alertHoldSec   = 15;    // Tempo de retencao da camera apos deteccao (s)
-    bool     autoCamEnabled = false; // Inicia manual (tecla A ativa disparo automatico)
+    bool     autoCamEnabled = false; // Inicia manual (tecla A ativa automatico)
+    bool     sdAutoRec      = true;  // Grava foto automatica no SD ao detectar presenca (tecla G)
     bool     buzzerMuted    = false;
     bool     mirrorX        = false;
 
-    bool     useApMode      = true;  // true = AP proprio (192.168.4.1) | false = Wi-Fi local/Hotspot
+    bool     useApMode      = true;  // true = AP proprio | false = Wi-Fi local/Hotspot
     String   wifiSsid       = "";
     String   wifiPass       = "";
 };
@@ -51,6 +51,7 @@ public:
         s.alertDistM     = prefs.getFloat("maxM", 3.0f);
         s.alertHoldSec   = prefs.getUInt("holdS", 15);
         s.autoCamEnabled = prefs.getBool("autoCam", false);
+        s.sdAutoRec      = prefs.getBool("sdRec", true);
         s.buzzerMuted    = prefs.getBool("mute", false);
         s.mirrorX        = prefs.getBool("mirrorX", false);
         s.useApMode      = prefs.getBool("apMode", true);
@@ -73,6 +74,7 @@ public:
         prefs.putFloat("maxM", s.alertDistM);
         prefs.putUInt("holdS", s.alertHoldSec);
         prefs.putBool("autoCam", s.autoCamEnabled);
+        prefs.putBool("sdRec", s.sdAutoRec);
         prefs.putBool("mute", s.buzzerMuted);
         prefs.putBool("mirrorX", s.mirrorX);
         prefs.putBool("apMode", s.useApMode);
@@ -88,9 +90,9 @@ public:
     }
 
     static void clamp(AppSettings &s) {
-        s.radarScaleM = clampFloat(s.radarScaleM, 3.0f, 8.0f);
-        s.alertDistM  = clampFloat(s.alertDistM, 0.5f, s.radarScaleM);
-        float maxMin  = (s.alertDistM > 0.25f) ? (s.alertDistM - 0.25f) : 0.0f;
+        s.radarScaleM   = clampFloat(s.radarScaleM, 3.0f, 8.0f);
+        s.alertDistM    = clampFloat(s.alertDistM, 0.5f, s.radarScaleM);
+        float maxMin    = (s.alertDistM > 0.25f) ? (s.alertDistM - 0.25f) : 0.0f;
         s.alertMinDistM = clampFloat(s.alertMinDistM, 0.0f, maxMin);
     }
 

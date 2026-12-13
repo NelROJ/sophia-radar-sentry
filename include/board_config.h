@@ -8,7 +8,7 @@
 #endif
 
 #define FW_PROJECT_NAME "SOPHIA RADAR SENTRY"
-#define FW_VERSION      "v0.4 - FASE 4"
+#define FW_VERSION      "v1.0 - FASE 5"
 
 // === Barramento I2C (CardKB v1.1 + OLED/RTC da Base) ===
 constexpr int PIN_I2C_SDA = 5;            // D4 (GPIO5)
@@ -19,14 +19,15 @@ constexpr uint8_t ADDR_CARDKB = 0x5F;
 constexpr uint8_t ADDR_OLED   = 0x3C;
 constexpr uint8_t ADDR_RTC    = 0x51;
 
-// === Barramento SPI (Display TFT 2.0" ST7789V GMT020-03-SD) ===
-constexpr int PIN_TFT_SCLK = 7;  // D8  (GPIO7)  -> Pino 3 (SCL) do TFT
-constexpr int PIN_TFT_MISO = 8;  // D9  (GPIO8)  -> Reservado para SD da placa Sense
-constexpr int PIN_TFT_MOSI = 9;  // D10 (GPIO9)  -> Pino 4 (SDA) do TFT
+// === Barramento SPI Compartilhado (Display TFT 2.0" + MicroSD da Placa Sense) ===
+constexpr int PIN_TFT_SCLK = 7;  // D8  (GPIO7)  -> Pino 3 (SCL) do TFT + SCK SD
+constexpr int PIN_TFT_MISO = 8;  // D9  (GPIO8)  -> MISO do MicroSD da Placa Sense
+constexpr int PIN_TFT_MOSI = 9;  // D10 (GPIO9)  -> Pino 4 (SDA) do TFT + MOSI SD
 
 constexpr int PIN_TFT_CS   = 1;  // D0  (GPIO1)  -> Pino 7 (CS)  do TFT
 constexpr int PIN_TFT_DC   = 2;  // D1  (GPIO2)  -> Pino 6 (DC)  do TFT
 constexpr int PIN_TFT_RST  = 3;  // D2  (GPIO3)  -> Pino 5 (RST) do TFT
+constexpr int PIN_SD_CS    = 21; // Interno      -> Chip Select do MicroSD da Placa Sense
 
 // === UART do Radar 24 GHz HLK-LD2450 ===
 // Cabo do usuario: Branco=Tx(RX|7), Vermelho=Rx(TX|6), Preto=5V, Amarelo=GND

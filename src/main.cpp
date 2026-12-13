@@ -2,6 +2,7 @@
 #include <Wire.h>
 #include <WiFi.h>
 #include <math.h>
+#include <time.h>
 #include "board_config.h"
 #include "display_config.h"
 #include "cardkb.h"
@@ -9,6 +10,7 @@
 #include "camera_ov3660.h"
 #include "settings_store.h"
 #include "web_portal.h"
+#include "sd_logger.h"
 
 #if USE_EXPANSION_BASE
 #include <Adafruit_GFX.h>
@@ -25,24 +27,25 @@ CameraOV3660  camera;
 SettingsStore store;
 AppSettings   cfg;
 WebPortal     portal;
+SdLogger      sdLogger;
 
-// Buffer PSRAM exclusivo para decodificar JPEG na tela TFT
+// Buffer PSRAM exclusivo para decodificacao no TFT e gravacao no MicroSD
 constexpr size_t TFT_JPG_MAX = 65536;
 uint8_t *tftJpgBuf = nullptr;
 
 // Paleta tatica militar (RGB565)
-constexpr uint16_t COL_BG        = 0x0020;
-constexpr uint16_t COL_PANEL     = 0x0102;
-constexpr uint16_t COL_GREEN     = 0x07E0;
-constexpr uint16_t COL_MIDGREEN  = 0x0520;
-constexpr uint16_t COL_DIMGREEN  = 0x02A0;
-constexpr uint16_t COL_DARKGRID  = 0x0180;
-constexpr uint16_t COL_DEADZONE  = 0x632C; // Cinza azulado (zona morta minima)
-constexpr uint16_t COL_AMBER     = 0xFD20;
-constexpr uint16_t COL_RED       = 0xF800;
-constexpr uint16_t COL_CYAN      = 0x07FF;
-constexpr uint16_t COL_YELLOW    = 0xFFE0;
-constexpr uint16_t COL_TEXT      = 0xDEFB;
+constexpr uint16_t COL_BG       = 0x0020;
+constexpr uint16_t COL_PANEL    = 0x0102;
+constexpr uint16_t COL_GREEN    = 0x07E0;
+constexpr uint16_t COL_MIDGREEN = 0x0520;
+constexpr uint16_t COL_DIMGREEN = 0x02A0;
+constexpr uint16_t COL_DARKGRID = 0x0180;
+constexpr uint16_t COL_DEADZONE = 0x632C;
+constexpr uint16_t COL_AMBER    = 0xFD20;
+constexpr uint16_t COL_RED      = 0xF800;
+constexpr uint16_t COL_CYAN     = 0x07FF;
+constexpr uint16_t COL_YELLOW   = 0xFFE0;
+constexpr uint16_t COL_TEXT     = 0xDEFB;
 
 enum class AppScreen {
     MENU,
@@ -64,14 +67,14 @@ const char *MENU_ITEMS[] = {
     "1. RADAR MILITAR  [ATIVO]",
     "2. CAMERA OV3660  [ATIVO]",
     "3. REDE WI-FI/AP  [ATIVO]",
-    "4. TESTE BUZZER / HARDWARE"
+    "4. TESTE BUZZER / CARTAO SD"
 };
 constexpr int MENU_COUNT = sizeof(MENU_ITEMS) / sizeof(MENU_ITEMS[0]);
 
 int     selectedMenu        = 0;
 String  inputBuffer         = "";
 uint8_t lastKeyHex          = 0x00;
-String  statusMessage       = "Enter em 1:Radar, 2:Camera ou 3:Wi-Fi.";
+String  statusMessage       = "Sistema completo. Use 1-4 ou setas + Enter.";
 bool    cameraOpenedByRadar = false;
 
 // Scanner de redes Wi-Fi para a Tela 3
@@ -88,6 +91,11 @@ bool     alertZoneNow  = false;
 bool     alertHoldOn   = false;
 uint32_t lastAlertMs   = 0;
 uint32_t lastSonarBeep = 0;
+
+// Controle de gravacao no MicroSD
+constexpr uint32_t AUTO_SNAP_INTERVAL_MS = 2000; // 1 foto a cada 2s durante alerta
+uint32_t lastAutoSnapMs   = 0;
+uint32_t snapFlashUntilMs = 0;
 
 // Telemetria da camera
 float    camFps        = 0.0f;
@@ -119,6 +127,19 @@ float closestValidDistanceM() {
     return best;
 }
 
+float closestValidAngleDeg() {
+    float bestD = 99.9f;
+    float ang   = 0.0f;
+    for (int i = 0; i < RadarLD2450::MAX_TARGETS; i++) {
+        const RadarTarget &t = radar.target(i);
+        if (t.active && !isTargetIgnored(t) && t.dist_m < bestD) {
+            bestD = t.dist_m;
+            ang   = cfg.mirrorX ? -t.angle_deg : t.angle_deg;
+        }
+    }
+    return ang;
+}
+
 int validActiveCount() {
     int count = 0;
     for (int i = 0; i < RadarLD2450::MAX_TARGETS; i++) {
@@ -143,6 +164,34 @@ void beep(uint16_t freq = 1800, uint16_t ms = 40) {
     (void)freq;
     (void)ms;
 #endif
+}
+
+void syncNtpIfSta() {
+    if (portal.isWifiUp() && !portal.isApMode()) {
+        // Horario de Brasilia (UTC-3)
+        configTime(-3 * 3600, 0, "a.st1.ntp.br", "pool.ntp.org");
+    }
+}
+
+bool captureSnapshotToSd(const char *reason) {
+    if (!sdLogger.isReady() || !camera.isReady() || tftJpgBuf == nullptr) {
+        return false;
+    }
+
+    size_t jpgLen = 0;
+    if (!camera.captureJpegCopy(tftJpgBuf, TFT_JPG_MAX, jpgLen) || jpgLen == 0) {
+        return false;
+    }
+
+    float d = closestValidDistanceM();
+    if (d > 90.0f) d = 0.0f;
+    float ang = closestValidAngleDeg();
+
+    if (sdLogger.saveSnapshot(tftJpgBuf, jpgLen, reason, d, ang)) {
+        snapFlashUntilMs = millis() + 700;
+        return true;
+    }
+    return false;
 }
 
 void scanI2C() {
@@ -217,39 +266,52 @@ void updateBaseOled() {
         baseOled.setCursor(0, 14);
         baseOled.printf("Radar : %s\n", radar.isConnected() ? "ONLINE" : "AGUARD.");
         baseOled.printf("Camera: %s\n", camera.sensorName());
-        baseOled.printf("Zona  : %.2f-%.1fm\n", cfg.alertMinDistM, cfg.alertDistM);
+        baseOled.printf("SD    : %s (%lu)\n",
+                        sdLogger.isReady() ? "OK" : "OFF",
+                        static_cast<unsigned long>(sdLogger.savedCount()));
         baseOled.printf("WebCam: %d cli\n", portal.streamClients());
         baseOled.setCursor(0, 55);
-        baseOled.print("FASE 4 - WI-FI ATIVO");
+        baseOled.print("FASE 5 - COMPLETO");
     } else if (currentScreen == AppScreen::RADAR) {
         baseOled.setCursor(0, 14);
-        baseOled.printf("RADAR %s CLI:%d\n", cfg.autoCamEnabled ? "[AUTO]" : "[MAN]", portal.streamClients());
+        baseOled.printf("RADAR %s REC:%s\n",
+                        cfg.autoCamEnabled ? "A" : "M",
+                        (sdLogger.isReady() && cfg.sdAutoRec) ? "ON" : "OF");
         baseOled.printf("ZONA: %.2f a %.1fm\n", cfg.alertMinDistM, cfg.alertDistM);
         float dValid = closestValidDistanceM();
         if (dValid < 90.0f) baseOled.printf("ALVO: %.2fm (%d)\n", dValid, validActiveCount());
         else baseOled.println("ALVO: LIVRE");
-        baseOled.printf("SOM:%s PKT:%lu\n", cfg.buzzerMuted ? "OFF" : "ON ", radar.frameCount());
+        baseOled.printf("SD:%lu WEB:%d\n",
+                        static_cast<unsigned long>(sdLogger.savedCount()),
+                        portal.streamClients());
 
         baseOled.setCursor(0, 54);
-        if (alertZoneNow) baseOled.print(">> ALERTA PRESENCA <<");
+        if (millis() < snapFlashUntilMs) baseOled.print(">> FOTO SALVA NO SD!");
+        else if (alertZoneNow) baseOled.print(">> ALERTA PRESENCA <<");
         else if (alertHoldOn) baseOled.printf("RETENCAO: %lus", remainingHoldSec());
         else baseOled.print("PERIMETRO SEGURO");
     } else if (currentScreen == AppScreen::CAMERA) {
         baseOled.setCursor(0, 14);
         baseOled.printf("CAM %s %.1ffps\n", camera.sensorName(), camFps);
-        baseOled.printf("WEB CLI: %d\n", portal.streamClients());
+        baseOled.printf("SD:%s (%lu) W:%d\n",
+                        sdLogger.isReady() ? "OK" : "OF",
+                        static_cast<unsigned long>(sdLogger.savedCount()),
+                        portal.streamClients());
         float dValid = closestValidDistanceM();
         if (dValid < 90.0f) baseOled.printf("ALVO: %.2fm\n", dValid);
         else baseOled.println("ALVO: LIVRE");
-        baseOled.printf("ZONA: %.2f-%.1fm\n", cfg.alertMinDistM, cfg.alertDistM);
+        baseOled.printf("REC:%s Z:%.1fm\n", cfg.sdAutoRec ? "AUTO" : "MAN ", cfg.alertDistM);
         baseOled.setCursor(0, 54);
-        baseOled.print(alertZoneNow ? ">> ALERTA ATIVO <<" : "PREVIEW + STREAM");
+        if (millis() < snapFlashUntilMs) baseOled.print(">> FOTO SALVA NO SD!");
+        else baseOled.print(alertZoneNow ? ">> ALERTA ATIVO <<" : "PREVIEW + STREAM");
     } else {
         baseOled.setCursor(0, 14);
         baseOled.printf("MODO: %s\n", portal.isApMode() ? "AP PROPRIO" : "WI-FI STA");
         baseOled.printf("SSID: %.14s\n", portal.activeSsid().c_str());
         baseOled.printf("IP  : %s\n", portal.ipAddress().c_str());
-        baseOled.printf("WEB : %d conectado\n", portal.streamClients());
+        baseOled.printf("SD  : %s (%lu)\n",
+                        sdLogger.isReady() ? "OK" : "OFF",
+                        static_cast<unsigned long>(sdLogger.savedCount()));
         baseOled.setCursor(0, 54);
         baseOled.print("CONFIG REDE CARDKB");
     }
@@ -274,10 +336,11 @@ void drawMenuScreen() {
 
     canvas.setTextColor(COL_TEXT, COL_BG);
     canvas.setCursor(8, 37);
-    canvas.printf("Rad:%s Cam:%s | %s http://%s",
+    canvas.printf("Rad:%s Cam:%s SD:%s(%lu) | %s",
                   radar.isConnected() ? "ON" : "OF",
                   camera.sensorName(),
-                  portal.isApMode() ? "AP" : "WF",
+                  sdLogger.isReady() ? "OK" : "OF",
+                  static_cast<unsigned long>(sdLogger.savedCount()),
                   portal.ipAddress().c_str());
     canvas.drawFastHLine(0, 50, 320, COL_DIMGREEN);
 
@@ -299,14 +362,18 @@ void drawMenuScreen() {
     canvas.drawRoundRect(8, 160, 304, 54, 4, COL_DIMGREEN);
     canvas.setTextColor(COL_GREEN, COL_BG);
     canvas.setCursor(14, 166);
-    canvas.printf("ZONA ATIVA: %.2fm a %.1fm | AutoCam: %s",
-                  cfg.alertMinDistM, cfg.alertDistM, cfg.autoCamEnabled ? "ON" : "OFF");
+    canvas.printf("ZONA: %.2fm-%.1fm | AutoCam:%s | SDRec:%s",
+                  cfg.alertMinDistM, cfg.alertDistM,
+                  cfg.autoCamEnabled ? "ON" : "OF",
+                  cfg.sdAutoRec ? "ON" : "OF");
 
     canvas.setTextColor(COL_TEXT, COL_BG);
     canvas.setCursor(14, 182);
     canvas.printf("Rede (%s): %s", portal.isApMode() ? "AP" : "STA", portal.activeSsid().c_str());
     canvas.setCursor(14, 197);
-    canvas.printf("Acesse no celular: http://%s", portal.ipAddress().c_str());
+    canvas.printf("Celular: http://%s | SD: %lu MB",
+                  portal.ipAddress().c_str(),
+                  static_cast<unsigned long>(sdLogger.cardSizeMb()));
 
     canvas.fillRect(0, 220, 320, 20, COL_PANEL);
     canvas.drawFastHLine(0, 220, 320, COL_DIMGREEN);
@@ -331,11 +398,12 @@ void drawRadarScreen() {
     canvas.print("RADAR");
 
     canvas.setTextColor(COL_TEXT, hdrBg);
-    canvas.setCursor(44, 6);
-    canvas.printf("Z:%.2f-%.1fm A:%s S:%s",
+    canvas.setCursor(42, 6);
+    canvas.printf("Z:%.2f-%.1fm A:%s G:%s SD:%lu",
                   cfg.alertMinDistM, cfg.alertDistM,
-                  cfg.autoCamEnabled ? "ON" : "OF",
-                  cfg.buzzerMuted ? "OF" : "ON");
+                  cfg.autoCamEnabled ? "1" : "0",
+                  cfg.sdAutoRec ? "1" : "0",
+                  static_cast<unsigned long>(sdLogger.savedCount()));
 
     canvas.setTextColor(radar.isConnected() ? COL_GREEN : COL_RED, hdrBg);
     canvas.setCursor(280, 6);
@@ -344,7 +412,10 @@ void drawRadarScreen() {
     canvas.fillRoundRect(4, 24, 220, 18, 3, COL_PANEL);
     canvas.drawRoundRect(4, 24, 220, 18, 3, alertZoneNow ? COL_RED : COL_DIMGREEN);
     canvas.setCursor(9, 29);
-    if (!radar.isConnected()) {
+    if (millis() < snapFlashUntilMs) {
+        canvas.setTextColor(COL_CYAN, COL_PANEL);
+        canvas.printf("FOTO SALVA: %s", sdLogger.lastFile().c_str());
+    } else if (!radar.isConnected()) {
         canvas.setTextColor(COL_RED, COL_PANEL);
         canvas.print("SEM SINAL RADAR (Verif. 5V/TX/RX)");
     } else if (alertZoneNow) {
@@ -377,13 +448,11 @@ void drawRadarScreen() {
         canvas.drawLine(RADAR_CX, RADAR_CY, ex, ey, lineCol);
     }
 
-    // Arco interno da Zona Morta Minima
     if (cfg.alertMinDistM > 0.01f && cfg.alertMinDistM <= cfg.radarScaleM) {
         float minR = (cfg.alertMinDistM / cfg.radarScaleM) * RADAR_R;
         drawSectorArc(minR, -60.0f, 60.0f, COL_DEADZONE, true);
     }
 
-    // Arco externo da Zona Maxima de Disparo
     if (cfg.alertDistM <= cfg.radarScaleM) {
         float alertR = (cfg.alertDistM / cfg.radarScaleM) * RADAR_R;
         drawSectorArc(alertR, -60.0f, 60.0f, alertZoneNow ? COL_RED : COL_AMBER, true);
@@ -460,8 +529,10 @@ void drawRadarScreen() {
 
     canvas.setTextColor(COL_MIDGREEN, COL_BG);
     canvas.setCursor(5, 198);
-    canvas.printf("MIN:%.2fm | EIXO:%s | WEB:%d",
-                  cfg.alertMinDistM, cfg.mirrorX ? "INV" : "NOR", portal.streamClients());
+    canvas.printf("SD:%s | SOM:%s | WEB:%d",
+                  sdLogger.isReady() ? "OK" : "OFF",
+                  cfg.buzzerMuted ? "OF" : "ON",
+                  portal.streamClients());
 
     canvas.drawFastVLine(227, 21, 200, COL_DIMGREEN);
 
@@ -499,7 +570,7 @@ void drawRadarScreen() {
     canvas.drawFastHLine(0, 222, 320, COL_DIMGREEN);
     canvas.setTextColor(COL_AMBER, COL_PANEL);
     canvas.setCursor(3, 227);
-    canvas.print("[C]Cam [A]Aut [UD]Max [LR]Min [R]Esc [M]Som");
+    canvas.print("[C]Cam [K]Foto [G]Rec [A]Aut [UD/LR]Zon [R]Esc");
 
     canvas.pushSprite(0, 0);
 }
@@ -552,12 +623,20 @@ void drawCameraScreen() {
     canvas.drawFastHLine(0, 19, 320, hudCol);
     canvas.setTextSize(1);
 
-    if (alertZoneNow && ((now / 350) % 2 == 0)) canvas.fillCircle(9, 9, 4, COL_RED);
-    else canvas.drawCircle(9, 9, 4, hudCol);
+    if (now < snapFlashUntilMs) {
+        canvas.fillCircle(9, 9, 4, COL_CYAN);
+    } else if (alertZoneNow && ((now / 350) % 2 == 0)) {
+        canvas.fillCircle(9, 9, 4, COL_RED);
+    } else {
+        canvas.drawCircle(9, 9, 4, hudCol);
+    }
 
     canvas.setTextColor(hudCol, topBg);
     canvas.setCursor(18, 6);
-    if (alertZoneNow) {
+    if (now < snapFlashUntilMs) {
+        canvas.setTextColor(COL_CYAN, topBg);
+        canvas.printf("SD SALVO #%lu", static_cast<unsigned long>(sdLogger.savedCount()));
+    } else if (alertZoneNow) {
         canvas.printf("ALERTA %.2fm", closestValidDistanceM());
     } else if (cameraOpenedByRadar && alertHoldOn) {
         canvas.printf("RET: %lus", remainingHoldSec());
@@ -570,14 +649,17 @@ void drawCameraScreen() {
     canvas.printf("IP:%s", portal.ipAddress().c_str());
 
     canvas.setTextColor(COL_AMBER, topBg);
-    canvas.setCursor(230, 6);
-    canvas.printf("%.0ffps W:%d A:%s", camFps, portal.streamClients(), cfg.autoCamEnabled ? "1" : "0");
+    canvas.setCursor(218, 6);
+    canvas.printf("%.0ffp G:%s SD:%lu",
+                  camFps,
+                  cfg.sdAutoRec ? "1" : "0",
+                  static_cast<unsigned long>(sdLogger.savedCount()));
 
     canvas.fillRect(0, 222, 320, 18, COL_PANEL);
     canvas.drawFastHLine(0, 222, 320, hudCol);
     canvas.setTextColor(COL_AMBER, COL_PANEL);
-    canvas.setCursor(4, 227);
-    canvas.print("[R]Rad [ESC]Men [A]Aut [V]Flp [H]Esp [B]Bril");
+    canvas.setCursor(3, 227);
+    canvas.print("[R]Rad [K]Foto [G]Rec [A]Aut [V]Flp [H]Esp [B]Br");
 
     canvas.pushSprite(0, 0);
 }
@@ -716,11 +798,20 @@ void executeMenuAction() {
             drawWifiScreen();
             break;
         case 3:
-            statusMessage = "Teste OK! Buzzer + Scan I2C executados.";
-            beep(1500, 80);
-            delay(100);
-            beep(2400, 120);
+            beep(1500, 70);
+            delay(90);
+            beep(2400, 100);
             scanI2C();
+            if (!sdLogger.isReady()) {
+                sdLogger.begin();
+            }
+            if (sdLogger.isReady()) {
+                bool ok = captureSnapshotToSd("TESTE");
+                statusMessage = ok ? ("SD OK! Foto teste: " + sdLogger.lastFile())
+                                   : "SD pronto, mas falha ao gravar teste.";
+            } else {
+                statusMessage = "Cartao SD ausente no slot da placa Sense.";
+            }
             drawMenuScreen();
             break;
     }
@@ -759,6 +850,13 @@ void handleRadarKey(uint8_t key) {
         camFrameAccum = 0;
         camFpsTimerMs = millis();
         beep(2100, 35);
+    } else if (key == 'k' || key == 'K' || key == ' ') {
+        bool ok = captureSnapshotToSd("MANUAL");
+        beep(ok ? 2800 : 800, 50);
+    } else if (key == 'g' || key == 'G') {
+        cfg.sdAutoRec = !cfg.sdAutoRec;
+        changed = true;
+        beep(cfg.sdAutoRec ? 2300 : 1100, 35);
     } else if (key == 'a' || key == 'A') {
         cfg.autoCamEnabled = !cfg.autoCamEnabled;
         changed = true;
@@ -815,6 +913,13 @@ void handleCameraKey(uint8_t key) {
         cameraOpenedByRadar = false;
         radar.clearTrails();
         beep(1700, 35);
+    } else if (key == 'k' || key == 'K' || key == ' ') {
+        bool ok = captureSnapshotToSd("MANUAL");
+        beep(ok ? 2800 : 800, 50);
+    } else if (key == 'g' || key == 'G') {
+        cfg.sdAutoRec = !cfg.sdAutoRec;
+        store.save(cfg);
+        beep(cfg.sdAutoRec ? 2300 : 1100, 35);
     } else if (key == 'a' || key == 'A') {
         cfg.autoCamEnabled = !cfg.autoCamEnabled;
         if (!cfg.autoCamEnabled) cameraOpenedByRadar = false;
@@ -895,6 +1000,7 @@ void handleWifiKey(uint8_t key) {
             wifiMsg = "Conectando em " + cfg.wifiSsid + "...";
             drawWifiScreen();
             bool ok = portal.startWiFi(cfg);
+            if (ok) syncNtpIfSta();
             wifiMsg = ok ? ("Conectado! Abra http://" + portal.ipAddress())
                          : "Falha no STA! Ativado AP 192.168.4.1";
             beep(ok ? 2400 : 1000, 80);
@@ -976,6 +1082,9 @@ void setup() {
         tftJpgBuf = static_cast<uint8_t *>(malloc(TFT_JPG_MAX));
     }
 
+    // Inicia MicroSD da placa Sense ANTES do TFT no barramento SPI compartilhado
+    sdLogger.begin();
+
     tft.init();
     tft.setRotation(1);
     tft.setColorDepth(16);
@@ -990,12 +1099,13 @@ void setup() {
     canvas.print("SOPHIA SENTRY");
     canvas.setTextSize(1);
     canvas.setTextColor(COL_AMBER, COL_BG);
-    canvas.setCursor(54, 122);
-    canvas.print("Iniciando Wi-Fi e Servidores...");
+    canvas.setCursor(42, 122);
+    canvas.print("Iniciando Wi-Fi, SD e Servidores...");
     canvas.pushSprite(0, 0);
 
     portal.init(&camera);
     portal.startWiFi(cfg);
+    syncNtpIfSta();
     pushPortalTelemetry();
 
     beep(1800, 60);
@@ -1022,6 +1132,7 @@ void loop() {
     }
     alertHoldOn = (lastAlertMs > 0) && ((millis() - lastAlertMs) < (cfg.alertHoldSec * 1000UL));
 
+    // Gatilho automatico Radar -> Camera -> Radar
     if (cfg.autoCamEnabled && camera.isReady()) {
         if (currentScreen == AppScreen::RADAR && alertZoneNow) {
             currentScreen = AppScreen::CAMERA;
@@ -1037,6 +1148,16 @@ void loop() {
         }
     }
 
+    // Captura automatica de fotos no MicroSD durante presenca na zona
+    if (cfg.sdAutoRec && sdLogger.isReady() && alertZoneNow &&
+        (currentScreen == AppScreen::RADAR || currentScreen == AppScreen::CAMERA)) {
+        if (millis() - lastAutoSnapMs >= AUTO_SNAP_INTERVAL_MS) {
+            lastAutoSnapMs = millis();
+            captureSnapshotToSd("ALERTA");
+        }
+    }
+
+    // Alerta sonoro cadenciado
     if ((currentScreen == AppScreen::RADAR || currentScreen == AppScreen::CAMERA) &&
         alertZoneNow && !cfg.buzzerMuted) {
         if (millis() - lastSonarBeep >= 850) {
@@ -1045,6 +1166,7 @@ void loop() {
         }
     }
 
+    // Leitura do CardKB
     static uint32_t lastKeyPoll = 0;
     if (millis() - lastKeyPoll >= 35) {
         lastKeyPoll = millis();
@@ -1058,6 +1180,7 @@ void loop() {
         }
     }
 
+    // Renderizacao da tela ativa
     static uint32_t lastRadarDraw = 0;
     static uint32_t lastCamDraw   = 0;
     if (currentScreen == AppScreen::RADAR && (millis() - lastRadarDraw >= 50)) {
@@ -1074,6 +1197,7 @@ void loop() {
         }
     }
 
+    // Atualizacao do OLED da Base e telemetria periodica
     static uint32_t lastAuxUpdate = 0;
     if (millis() - lastAuxUpdate >= 300) {
         lastAuxUpdate = millis();
